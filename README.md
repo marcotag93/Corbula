@@ -17,7 +17,7 @@
 **The broadcast channels you own, as a familiar desktop file manager.**
 Read-only on Telegram · virtual folders that live only on your machine · 100% local, append-only.
 
-`<sub>`[Features](#-features) · [Quick start](#-quick-start) · [Drive mount](#-mount-as-a-drive) · [How it works](#-how-it-works) · [Stack](#-stack) · [Safety](#-safety) · [Development](#-development) `</sub>`
+<sub>[Features](#-features) · [Quick start](#-quick-start) · [Drive mount](#-mount-as-a-drive) · [How it works](#-how-it-works) · [Stack](#-stack) · [Safety](#-safety) · [Development](#-development)</sub>
 
 </div>
 
