@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Corbula
+Comment=Browse your Telegram channels as a desktop file manager
+Exec=corbula
+Icon=corbula
+Terminal=false
+Type=Application
+Categories=Network;FileTools;

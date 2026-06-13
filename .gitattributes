@@ -1,0 +1,19 @@
+# "LF -> CRLF" working-tree warnings and keeps diffs clean.
+* text=auto eol=lf
+
+# Binary assets — never touch their bytes.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.icns binary
+*.pdf  binary
+*.zip  binary
+*.dmg  binary
+*.exe  binary
+*.AppImage binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary

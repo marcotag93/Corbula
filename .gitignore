@@ -1,0 +1,60 @@
+# Byte-compiled
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+build/
+dist/
+AppDir/
+*.egg-info/
+.eggs/
+*.egg
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Tooling caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# App runtime data (NEVER commit Telegram session)
+*.session
+*.session-journal
+.corbula/
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs
+*.log
+logs/
+
+# Secrets / env
+.env
+.env.*
+!.env.example
+
+# generated packaging icons
+.github/packaging/corbula.ico
+.github/packaging/corbula.icns
+.github/packaging/corbula.iconset/
+
+# local-only project notes
+CLAUDE.md
+docs/

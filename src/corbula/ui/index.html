@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Corbula</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles/app.css" />
+  </head>
+  <body>
+    <div id="auth-shell" hidden>
+      <canvas id="auth-bg" class="auth-bg" aria-hidden="true"></canvas>
+      <section class="auth-card auth-landing">
+        <div class="auth-mark" aria-hidden="true">
+          <img src="/corbula-mark-teal.png" alt="Corbula" />
+        </div>
+        <h1>Corbula</h1>
+        <p class="auth-tagline">Your own Telegram channels, as a desktop file manager.</p>
+        <p class="subtle">Sign in to your Telegram account</p>
+
+        <form id="auth-credentials">
+          <label>API ID
+            <input name="api_id" type="number" min="1" required autocomplete="off" />
+          </label>
+          <label>API hash
+            <input name="api_hash" type="text" minlength="16" required autocomplete="off" />
+          </label>
+          <p class="auth-hint">
+            Sign in at my.telegram.org with your Telegram account and create an
+            app under “API development tools” to get your API ID and hash —
+            see the
+            <a href="https://core.telegram.org/api/obtaining_api_id" target="_blank" rel="noopener noreferrer">official guide</a>.
+          </p>
+          <button type="submit">Save credentials</button>
+        </form>
+
+        <form id="auth-phone" hidden>
+          <label>Phone (E.164)
+            <input name="phone" type="tel" pattern="^\+\d{4,20}$" required />
+          </label>
+          <button type="submit">Send code</button>
+        </form>
+
+        <form id="auth-code" hidden>
+          <label>Login code
+            <input name="code" type="text" required />
+          </label>
+          <button type="submit">Verify</button>
+        </form>
+
+        <form id="auth-password" hidden>
+          <label>2FA password
+            <input name="password" type="password" required />
+          </label>
+          <button type="submit">Submit</button>
+        </form>
+
+        <p id="auth-error" class="error" hidden></p>
+      </section>
+    </div>
+
+    <div id="lock-shell" hidden>
+      <section class="auth-card lock-card">
+        <div class="lock-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="11" width="15" height="9" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+        </div>
+        <h1>Locked</h1>
+        <p class="subtle">Enter your passcode to unlock</p>
+        <form id="lock-form">
+          <label>Passcode
+            <input name="passcode" type="password" required autocomplete="off" autofocus />
+          </label>
+          <button type="submit">Unlock</button>
+        </form>
+        <p id="lock-error" class="error" hidden></p>
+      </section>
+    </div>
+
+    <main id="app-shell" hidden>
+      <header class="hb" id="headerbar">
+        <div class="brand">
+          <span class="mk" aria-hidden="true">
+            <img src="/corbula-mark-teal.png" alt="" width="18" height="18" />
+          </span>
+          <b>Corbula</b>
+        </div>
+
+        <div class="hb-nav linked">
+          <button id="back" class="ic" title="Back (Alt+Left)" aria-label="Back">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
+          </button>
+          <button id="forward" class="ic" title="Forward (Alt+Right)" aria-label="Forward">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6" /></svg>
+          </button>
+        </div>
+
+        <nav class="menubar" aria-label="Main menu">
+          <div class="hb-menu">
+            <button class="menu-btn" data-menu="file" aria-haspopup="true" aria-expanded="false">File</button>
+            <div class="popover popover-menu" hidden role="menu">
+              <button class="pop-item" data-action="new-folder" role="menuitem">New Folder…<span class="kbd">Ctrl+Shift+N</span></button>
+              <button class="pop-item" data-action="upload-file" role="menuitem">Upload File…</button>
+              <hr class="pop-sep" />
+              <button class="pop-item" data-action="export-folders" role="menuitem">Export Folders…</button>
+              <button class="pop-item" data-action="import-folders" role="menuitem">Import Folders…</button>
+              <hr class="pop-sep" />
+              <button class="pop-item" data-action="logout" role="menuitem">Sign Out</button>
+              <hr class="pop-sep" />
+              <button class="pop-item pop-item-danger" data-action="quit" role="menuitem">Quit</button>
+            </div>
+          </div>
+          <div class="hb-menu">
+            <button class="menu-btn" data-menu="settings" aria-haspopup="true" aria-expanded="false">Settings</button>
+            <div class="popover popover-menu" hidden role="menu">
+              <button class="pop-item" data-action="set-downloads-path" role="menuitem">Set Download Path…</button>
+              <hr class="pop-sep" />
+              <button class="pop-item" data-action="security" role="menuitem">Security</button>
+              <button class="pop-item" data-action="lock-now" role="menuitem" hidden>Lock</button>
+              <hr class="pop-sep" data-mount-sep hidden />
+              <button class="pop-item" data-action="mount-drive" role="menuitem" hidden>Mount as Drive…</button>
+              <button class="pop-item" data-action="unmount-drive" role="menuitem" hidden>Unmount Drive</button>
+            </div>
+          </div>
+          <div class="hb-menu">
+            <button class="menu-btn" data-menu="about" aria-haspopup="true" aria-expanded="false">About</button>
+            <div class="popover popover-menu" hidden role="menu">
+              <button class="pop-item" data-action="about" role="menuitem">About Corbula</button>
+            </div>
+          </div>
+          <button id="quick-lock" class="ic quick-lock" type="button" title="Lock now" aria-label="Lock now" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="11" width="15" height="9" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+          </button>
+        </nav>
+
+        <nav id="pathbar" class="path" aria-label="Location"></nav>
+
+        <label class="search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3-3" /></svg>
+          <input id="search" type="search" placeholder="Search this folder" autocomplete="off" />
+        </label>
+
+        <div class="seg hb-view linked" role="group" aria-label="View mode">
+          <button class="ic" data-view-mode="grid" title="Grid view" aria-label="Grid view">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>
+          </button>
+          <button class="ic" data-view-mode="list" title="List view" aria-label="List view">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="body">
+        <aside class="sidebar" id="sidebar">
+          <section class="sb-section">
+            <h3 class="sb-title">Places</h3>
+            <ul class="sb-list" id="sb-places">
+              <li data-place="home">
+                <span class="sb-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="6" r="2.3" /><circle cx="18.5" cy="7.5" r="2.3" /><circle cx="11.5" cy="17.5" r="2.6" /><path d="M6.8 7.2 9.8 15M16.6 9.4 13.2 15.6" /></svg>
+                </span>
+                <span class="sb-label">Home</span>
+              </li>
+              <li data-place="search">
+                <span class="sb-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3-3" /></svg>
+                </span>
+                <span class="sb-label">Search</span>
+              </li>
+              <li data-place="downloads">
+                <span class="sb-icon" aria-hidden="true">⬇</span>
+                <span class="sb-label">Downloads</span>
+              </li>
+            </ul>
+          </section>
+
+          <section class="sb-section">
+            <div class="sb-header">
+              <h3 class="sb-title">Bookmarks</h3>
+              <button id="sidebar-new-folder" class="sb-add" title="New folder (Ctrl+Shift+N)" aria-label="Add folder">+</button>
+            </div>
+            <ul class="sb-list" id="folders"></ul>
+            <p id="folders-empty" class="sb-empty" hidden>No bookmarks yet</p>
+          </section>
+
+          <section class="sb-section">
+            <div class="sb-header">
+              <h3 class="sb-title">Channels</h3>
+              <button id="channels-show-hidden" class="sb-add" title="Show hidden channels" aria-label="Show hidden channels" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></svg>
+              </button>
+            </div>
+            <ul class="sb-list" id="dialogs"></ul>
+          </section>
+        </aside>
+
+        <section class="main">
+          <div class="toolbar">
+            <div class="h1" id="view-title">Downloads</div>
+            <div class="sub" id="view-subtitle"></div>
+            <div class="spacer"></div>
+            <button class="chip" id="sort-chip" type="button" title="Sort order">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4" /></svg>
+              <span id="sort-label">Newest</span>
+            </button>
+            <div class="filter-wrap" id="filter-wrap">
+              <button class="chip" id="filter-chip" type="button" title="Filter items" aria-expanded="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z" /></svg>
+                <span>Filter</span>
+              </button>
+              <div class="popover filter-pop" id="filter-pop" hidden>
+                <div class="filter-row filter-types" role="group" aria-label="File type">
+                  <button class="filter-type" data-facet-kind="image" type="button">Image</button>
+                  <button class="filter-type" data-facet-kind="video" type="button">Video</button>
+                  <button class="filter-type" data-facet-kind="audio" type="button">Audio</button>
+                  <button class="filter-type" data-facet-kind="doc" type="button">Doc</button>
+                </div>
+                <label class="filter-field">Size (MB)
+                  <span class="filter-pair">
+                    <input id="filter-min" type="number" min="0" inputmode="numeric" placeholder="min" />
+                    <input id="filter-max" type="number" min="0" inputmode="numeric" placeholder="max" />
+                  </span>
+                </label>
+                <button class="filter-clear" id="filter-clear" type="button">Clear filters</button>
+              </div>
+            </div>
+            <button class="chip tealb" id="upload-here" type="button" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V6M5 12l7-7 7 7" /></svg>
+              Upload here
+            </button>
+          </div>
+
+          <div class="content">
+            <div id="view" class="view view-grid view-size-2" tabindex="0"></div>
+            <div id="empty" class="empty-state" hidden>
+              <div class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" /></svg>
+              </div>
+              <p class="empty-title">Folder is Empty</p>
+              <p class="empty-hint">Select a channel or bookmark to view its contents.</p>
+            </div>
+          </div>
+
+          <footer class="status" id="statusbar">
+            <span id="status-count">0 items</span>
+            <span class="status-sep" id="status-selection-sep" hidden>·</span>
+            <span id="status-selection" hidden></span>
+            <span class="status-sep">·</span>
+            <span id="status-size" class="mono"></span>
+            <div class="zoom">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3-3M8 11h6" /></svg>
+              <input id="zoom-slider" type="range" min="0" max="3" step="1" value="2" aria-label="Icon size" />
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3-3M11 8v6M8 11h6" /></svg>
+            </div>
+          </footer>
+        </section>
+      </div>
+
+      <ul id="context-menu" class="menu context-menu" role="menu" hidden></ul>
+      <ul id="context-submenu" class="menu context-submenu" role="menu" hidden></ul>
+
+      <div id="toasts" class="toasts" aria-live="polite"></div>
+
+      <div id="modal-root" class="modal-root" hidden>
+        <div class="modal-backdrop" data-modal-dismiss></div>
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <header class="modal-header">
+            <h2 id="modal-title">Title</h2>
+          </header>
+          <div class="modal-body">
+            <p class="subtle" id="modal-description"></p>
+            <label id="modal-label" for="modal-input">Name</label>
+            <input id="modal-input" type="text" spellcheck="false" autocomplete="off" />
+            <p class="modal-meta" id="modal-meta" hidden></p>
+          </div>
+          <footer class="modal-actions">
+            <button data-modal-dismiss>Cancel</button>
+            <button id="modal-save" class="suggested">Save</button>
+          </footer>
+        </section>
+      </div>
+
+      <div id="security-modal" class="modal-root" hidden>
+        <div class="modal-backdrop" data-security-dismiss></div>
+        <section class="modal" role="dialog" aria-modal="true" aria-labelledby="security-title">
+          <header class="modal-header">
+            <h2 id="security-title">Security</h2>
+          </header>
+          <div class="modal-body sec-body">
+            <div class="sec-row">
+              <div class="sec-row-head">
+                <span class="sec-name">App passcode</span>
+                <span id="sec-passcode-status" class="sec-status">Disabled</span>
+              </div>
+              <p class="subtle">Lock the app with a local passcode, like Telegram. It is independent of your Telegram login.</p>
+              <label id="sec-current-wrap" hidden>Current passcode
+                <input id="sec-current" type="password" autocomplete="off" />
+              </label>
+              <label>New passcode
+                <input id="sec-new" type="password" autocomplete="off" />
+              </label>
+              <label>Confirm passcode
+                <input id="sec-confirm" type="password" autocomplete="off" />
+              </label>
+              <div class="sec-actions">
+                <button id="sec-save-passcode" class="suggested">Enable</button>
+                <button id="sec-disable-passcode" class="destructive" hidden>Disable</button>
+              </div>
+            </div>
+
+            <div id="sec-lock-row" class="sec-row" hidden>
+              <div class="sec-row-head"><span class="sec-name">Auto-lock</span></div>
+              <p class="subtle">Lock automatically after a period of inactivity.</p>
+              <select id="sec-lock-timeout">
+                <option value="0">Disabled (manual only)</option>
+                <option value="1">If away for 1 minute</option>
+                <option value="5">If away for 5 minutes</option>
+                <option value="15">If away for 15 minutes</option>
+                <option value="60">If away for 1 hour</option>
+                <option value="300">If away for 5 hours</option>
+              </select>
+            </div>
+
+            <div class="sec-row">
+              <div class="sec-row-head"><span class="sec-name">Login persistence</span></div>
+              <p class="subtle">Skip phone code and 2FA for this many days after each login. Set 0 to never expire.</p>
+              <label>Days (0–365)
+                <input id="sec-login-days" type="number" min="0" max="365" />
+              </label>
+              <p id="sec-login-last" class="modal-meta"></p>
+            </div>
+
+            <div class="sec-row">
+              <div class="sec-row-head"><span class="sec-name">Storage limit</span></div>
+              <p class="subtle">Cap the size of your bookmarked library to avoid hoarding. Set 0 for no limit.</p>
+              <label>GB (0 = unlimited)
+                <input id="sec-storage-limit" type="number" min="0" />
+              </label>
+              <p id="sec-storage-usage" class="modal-meta"></p>
+            </div>
+
+            <div class="sec-row">
+              <div class="sec-row-head">
+                <span class="sec-name">Folder sync</span>
+                <span id="sec-sync-status" class="sec-status">Off</span>
+              </div>
+              <p class="subtle">Mirror your folder structure across your machines through your Telegram Saved Messages. Read-only on your channels; only tiny structure files are uploaded.</p>
+              <label class="sec-check">
+                <input id="sec-sync-enabled" type="checkbox" />
+                Keep this machine's folders in sync
+              </label>
+              <label>This device's name
+                <input id="sec-sync-device" type="text" maxlength="64" autocomplete="off" />
+              </label>
+              <label>Store sync files in
+                <select id="sec-sync-channel"></select>
+              </label>
+              <label>Warn to prune sync files after (0 = never)
+                <input id="sec-sync-warn" type="number" min="0" />
+              </label>
+              <div class="sec-actions">
+                <button id="sec-sync-now" type="button">Sync now</button>
+              </div>
+              <p id="sec-sync-meta" class="modal-meta"></p>
+            </div>
+
+            <p id="sec-error" class="error" hidden></p>
+          </div>
+          <footer class="modal-actions">
+            <button data-security-dismiss>Close</button>
+            <button id="sec-save" class="suggested">Save</button>
+          </footer>
+        </section>
+      </div>
+
+      <div id="about-modal" class="modal-root" hidden>
+        <div class="modal-backdrop" data-about-dismiss></div>
+        <section class="modal about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title">
+          <div class="about-head">
+            <img class="about-logo" src="/corbula-mark-teal.png" alt="Corbula" />
+            <h2 id="about-title">Corbula</h2>
+            <p class="about-version mono" id="about-version"></p>
+            <p class="subtle">Your own Telegram channels, as a desktop file manager.</p>
+          </div>
+          <div class="about-author">
+            <h3>Author</h3>
+            <p class="about-name"><b>Marco Tagliaferri</b> — PhD Candidate in Neuroscience</p>
+            <p class="about-affil">Center for Mind/Brain Sciences (CIMeC), University of Trento, Italy</p>
+            <div class="about-emails">
+              <button type="button" class="copy-email" data-copy="marco.tagliaferri@unitn.it" title="Click to copy">
+                <span class="ce-text">marco.tagliaferri@unitn.it</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+              </button>
+              <button type="button" class="copy-email" data-copy="marco.tagliaferri93@gmail.com" title="Click to copy">
+                <span class="ce-text">marco.tagliaferri93@gmail.com</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+              </button>
+            </div>
+            <p class="about-copyhint subtle">Click an email to copy it</p>
+            <p class="about-github mono">GitHub: marcotag93</p>
+          </div>
+          <footer class="modal-actions">
+            <button class="suggested" data-about-dismiss>Close</button>
+          </footer>
+        </section>
+      </div>
+
+      <div id="viewer" class="viewer" hidden>
+        <div class="viewer-backdrop" data-viewer-dismiss></div>
+        <div class="viewer-frame">
+          <header class="viewer-bar">
+            <span class="viewer-title" id="viewer-title"></span>
+            <div class="viewer-actions">
+              <div id="viewer-tracks" class="viewer-tracks"></div>
+              <button id="viewer-download" class="viewer-btn">Download</button>
+              <button id="viewer-close" class="viewer-btn" data-viewer-dismiss aria-label="Close" title="Close (Esc)">✕</button>
+            </div>
+          </header>
+          <div id="viewer-hint" class="viewer-hint" hidden>
+            <span class="viewer-hint-text"></span>
+            <div class="viewer-hint-actions">
+              <button id="viewer-hint-vlc" class="viewer-btn" type="button">Open in VLC</button>
+              <button id="viewer-hint-dismiss" class="viewer-hint-close" type="button" aria-label="Dismiss">✕</button>
+            </div>
+          </div>
+          <div class="viewer-body" id="viewer-body"></div>
+        </div>
+      </div>
+    </main>
+
+    <script type="module" src="/scripts/app.js"></script>
+  </body>
+</html>
