@@ -14,6 +14,8 @@ from corbula.mount.service import _MOUNT_ACTIVE_WINDOW, MountService
 
 def _reset_activity() -> None:
     activity._last_read = 0.0
+    activity._last_write = 0.0
+    activity._active_uploads = 0
 
 
 def test_was_read_within_false_before_any_read() -> None:
@@ -57,3 +59,20 @@ def test_service_active_false_when_not_mounted() -> None:
     _reset_activity()
     activity.note_read()  # recent read, but nothing is mounted
     assert MountService().active() is False
+
+
+def test_write_and_upload_activity_keep_mount_active() -> None:
+    _reset_activity()
+    assert activity.was_active_within(_MOUNT_ACTIVE_WINDOW) is False
+
+    activity.note_write()
+    assert activity.was_active_within(_MOUNT_ACTIVE_WINDOW) is True
+
+    activity._last_write = time.monotonic() - _MOUNT_ACTIVE_WINDOW - 1
+    assert activity.was_active_within(_MOUNT_ACTIVE_WINDOW) is False
+
+    activity.enter_upload()
+    assert activity.was_active_within(_MOUNT_ACTIVE_WINDOW) is True
+    activity.leave_upload()
+    assert activity._active_uploads == 0
+    assert activity.was_active_within(_MOUNT_ACTIVE_WINDOW) is True

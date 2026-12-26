@@ -1,41 +1,105 @@
 // Thin REST client for the local FastAPI backend.
 const BASE = "/api/v1";
+const CSRF_TOKEN =
+  typeof document !== "undefined"
+    ? document.querySelector('meta[name="corbula-token"]')?.getAttribute("content") || ""
+    : "";
+
+export function csrfHeaders(method, token = CSRF_TOKEN) {
+  const upper = (method || "GET").toUpperCase();
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS" || !token) {
+    return {};
+  }
+  return { "X-Corbula-Token": token };
+}
+
+export function parseJsonSafe(text) {
+  if (!text) return { ok: true, data: null };
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, data: null };
+  }
+}
+
+export function formatApiError(data, rawText, statusText) {
+  if (data && typeof data === "object" && data.detail != null) {
+    if (typeof data.detail === "string") return data.detail;
+    if (Array.isArray(data.detail)) {
+      const parts = data.detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object") {
+            const msg = item.msg || item.message || JSON.stringify(item);
+            const loc = Array.isArray(item.loc)
+              ? item.loc.filter((p) => p !== "body" && p !== "query" && p !== "path").join(".")
+              : "";
+            return loc ? `${loc}: ${msg}` : String(msg);
+          }
+          return String(item);
+        })
+        .filter(Boolean);
+      if (parts.length) return parts.join("; ");
+    } else if (typeof data.detail === "object") {
+      return JSON.stringify(data.detail);
+    } else {
+      return String(data.detail);
+    }
+  }
+  if (rawText && rawText.trim()) return rawText.trim();
+  return statusText || "Request failed";
+}
 
 // A 423 means the server gate considers the session locked while the client
 // thought otherwise (e.g. the backend restarted). Fail closed: signal the app
 // to show the lock screen so the user re-authenticates.
 function onLocked() {
-  window.dispatchEvent(new CustomEvent("corbula:locked"));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("corbula:locked"));
+  }
 }
 
 async function request(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...csrfHeaders(options.method),
+    ...(options.headers || {}),
+  };
   const res = await fetch(BASE + path, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   if (res.status === 423) onLocked();
   if (res.status === 204) return null;
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  const parsed = parseJsonSafe(text);
   if (!res.ok) {
-    const detail = (data && data.detail) || res.statusText;
-    throw new Error(detail);
+    const err = new Error(formatApiError(parsed.data, text, res.statusText));
+    err.status = res.status;
+    throw err;
   }
-  return data;
+  return parsed.ok ? parsed.data : null;
 }
 
 async function uploadFile(path, file, signal) {
   const form = new FormData();
   form.append("file", file, file.name);
-  const res = await fetch(BASE + path, { method: "POST", body: form, signal });
+  const res = await fetch(BASE + path, {
+    method: "POST",
+    headers: csrfHeaders("POST"),
+    body: form,
+    signal,
+  });
   if (res.status === 423) onLocked();
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  const parsed = parseJsonSafe(text);
   if (!res.ok) {
-    throw new Error((data && data.detail) || res.statusText);
+    const err = new Error(formatApiError(parsed.data, text, res.statusText));
+    err.status = res.status;
+    throw err;
   }
-  return data;
+  return parsed.ok ? parsed.data : null;
 }
 
 export const api = {
@@ -62,6 +126,7 @@ export const api = {
   folders: {
     list: () => request("/folders"),
     revision: () => request("/folders/revision"),
+    stats: () => request("/folders/stats"),
     create: (name, parent_id = null) =>
       request("/folders", { method: "POST", body: { name, parent_id } }),
     rename: (id, name) =>
@@ -76,9 +141,28 @@ export const api = {
     export: () => request("/folders/export"),
     exportFolder: (id) => request(`/folders/${id}/export`),
     import: (data) => request("/folders/import", { method: "POST", body: data }),
-    contents: (id) => request(`/folders/${id}`),
-    search: (q, { limit = 200 } = {}) =>
-      request(`/folders/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+    contents: (id, refresh = false) =>
+      request(`/folders/${id}${refresh ? "?refresh=true" : ""}`),
+    search: (q = "", { kind = "", minSize = null, maxSize = null, tags = [], limit = 200 } = {}) => {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      const kinds = Array.isArray(kind) ? kind : (kind ? [kind] : []);
+      for (const k of kinds) {
+        if (k) params.append("kind", k);
+      }
+      if (minSize != null && Number.isFinite(minSize) && minSize >= 0) {
+        params.set("min_size", String(Math.floor(minSize)));
+      }
+      if (maxSize != null && Number.isFinite(maxSize) && maxSize >= 0) {
+        params.set("max_size", String(Math.floor(maxSize)));
+      }
+      const tagList = Array.isArray(tags) ? tags : (tags ? [tags] : []);
+      for (const t of tagList) {
+        if (t) params.append("tag", t);
+      }
+      params.set("limit", String(limit));
+      return request(`/folders/search?${params.toString()}`);
+    },
     addItem: (id, chat_id, message_id) =>
       request(`/folders/${id}/items`, {
         method: "POST",
@@ -89,6 +173,21 @@ export const api = {
     removeMessage: (id, chatId, messageId) =>
       request(`/folders/${id}/messages/${chatId}/${messageId}`, {
         method: "DELETE",
+      }),
+    bulkLink: (folder_id, items) =>
+      request("/folders/items/bulk-link", {
+        method: "POST",
+        body: { folder_id, items },
+      }),
+    bulkUnlink: (folder_id, items) =>
+      request("/folders/items/bulk-unlink", {
+        method: "POST",
+        body: { folder_id, items },
+      }),
+    bulkMove: (source_folder_id, target_folder_id, items) =>
+      request("/folders/items/bulk-move", {
+        method: "POST",
+        body: { source_folder_id, target_folder_id, items },
       }),
     move: (id, parent_id, sort_order = 0) =>
       request(`/folders/${id}/move`, {
@@ -111,15 +210,25 @@ export const api = {
         file,
         signal,
       ),
-    uploadPath: (id, path, signal, progressToken) =>
+    uploadPath: (id, token, signal, progressToken) =>
       request(
         `/folders/${id}/upload-path${progressToken ? `?progress_token=${progressToken}` : ""}`,
-        { method: "POST", body: { path }, signal },
+        { method: "POST", body: { token }, signal },
       ),
     uploadProgress: (token) =>
       request(`/folders/upload-progress/${encodeURIComponent(token)}`),
   },
+  tags: {
+    list: () => request("/tags"),
+    add: (items, tags) => request("/tags/add", { method: "POST", body: { items, tags } }),
+    remove: (items, tags) => request("/tags/remove", { method: "POST", body: { items, tags } }),
+    listSmartViews: () => request("/tags/smart-views"),
+    createSmartView: (body) => request("/tags/smart-views", { method: "POST", body }),
+    updateSmartView: (id, body) => request(`/tags/smart-views/${id}`, { method: "PATCH", body }),
+    deleteSmartView: (id) => request(`/tags/smart-views/${id}`, { method: "DELETE" }),
+  },
   downloads: {
+    list: () => request("/downloads"),
     start: (chat_id, message_id, file_name) =>
       request("/downloads", {
         method: "POST",
@@ -132,8 +241,17 @@ export const api = {
       request("/downloads/files/reveal", { method: "POST", body: { name } }),
     get: (id) => request(`/downloads/${id}`),
     cancel: (id) => request(`/downloads/${id}/cancel`, { method: "POST" }),
+    remove: (id) => request(`/downloads/${id}`, { method: "DELETE" }),
     reveal: (id) => request(`/downloads/${id}/reveal`, { method: "POST" }),
     open: (id) => request(`/downloads/${id}/open`, { method: "POST" }),
+  },
+  transfers: {
+    list: () => request("/downloads/transfers"),
+    clearFinished: () => request("/downloads/transfers/finished", { method: "DELETE" }),
+    cancelUpload: (id) =>
+      request(`/downloads/uploads/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+    removeUpload: (id) =>
+      request(`/downloads/uploads/${encodeURIComponent(id)}`, { method: "DELETE" }),
   },
   settings: {
     getDownloadsPath: () => request("/settings/downloads-path"),
@@ -149,6 +267,13 @@ export const api = {
         body: { limit_bytes },
       }),
     getStorageUsage: () => request("/settings/storage-usage"),
+    getPreferredPlayer: () => request("/settings/preferred-player"),
+    setPreferredPlayer: (player) =>
+      request("/settings/preferred-player", { method: "PUT", body: { player } }),
+    getAutoMount: () => request("/settings/auto-mount"),
+    setAutoMount: (enabled) =>
+      request("/settings/auto-mount", { method: "PUT", body: { enabled } }),
+    getSystemHealth: () => request("/settings/system-health"),
     getHiddenChannels: () => request("/settings/hidden-channels"),
     hideChannel: (chat_id) =>
       request("/settings/hidden-channels", { method: "POST", body: { chat_id } }),
@@ -168,9 +293,6 @@ export const api = {
         method: "PUT",
         body: { chat_id, color },
       }),
-    getTheme: () => request("/settings/theme"),
-    setTheme: (theme) =>
-      request("/settings/theme", { method: "PUT", body: { theme } }),
   },
   mount: {
     status: () => request("/mount"),
@@ -181,10 +303,16 @@ export const api = {
   },
   sync: {
     status: () => request("/sync/status"),
+    autoCreateChannel: () => request("/sync/channel/auto-create", { method: "POST" }),
     setSettings: (body) => request("/sync/settings", { method: "PUT", body }),
     pull: () => request("/sync/pull", { method: "POST" }),
     push: () => request("/sync/push", { method: "POST" }),
     segmentCount: () => request("/sync/segment-count"),
+    enableEncryption: (passphrase, push_snapshot = true) =>
+      request("/sync/encryption", { method: "PUT", body: { passphrase, push_snapshot } }),
+    disableEncryption: () => request("/sync/encryption", { method: "DELETE" }),
+    resetEpoch: () => request("/sync/reset-epoch", { method: "POST" }),
+    prunePlan: () => request("/sync/prune-plan", { method: "POST" }),
   },
   security: {
     status: () => request("/security/status"),
@@ -198,6 +326,14 @@ export const api = {
     reset: () => request("/security/reset", { method: "POST" }),
     setLockTimeout: (minutes) =>
       request("/security/lock-timeout", { method: "PUT", body: { minutes } }),
+  },
+  updates: {
+    status: () => request("/updates/status"),
+    check: (force = false) =>
+      request("/updates/check", { method: "POST", body: { force: !!force } }),
+    install: () => request("/updates/install", { method: "POST" }),
+    cancel: () => request("/updates/cancel", { method: "POST" }),
+    openRelease: () => request("/updates/open-release", { method: "POST" }),
   },
   thumbUrl: (chatId, messageId) => `${BASE}/thumbs/${chatId}/${messageId}`,
   mediaUrl: (chatId, messageId) => `${BASE}/media/${chatId}/${messageId}`,
@@ -218,6 +354,12 @@ export const api = {
     const query = params.toString();
     return `${BASE}/media/${chatId}/${messageId}/subtitle/${index}${query ? `?${query}` : ""}`;
   },
+  externalPlayers: () => request("/media/external-players"),
+  openInExternalPlayer: (chatId, messageId, player) =>
+    request(`/media/${chatId}/${messageId}/external-player`, {
+      method: "POST",
+      body: { player },
+    }),
   openInVlc: (chatId, messageId) =>
     request(`/media/${chatId}/${messageId}/vlc`, { method: "POST" }),
   resetStreams: () => request("/media/streams/reset", { method: "POST" }),

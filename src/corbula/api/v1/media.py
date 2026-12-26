@@ -13,11 +13,19 @@ import logging
 import re
 import time
 from collections.abc import AsyncGenerator
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ...config import get_settings
+from ...services.external_player_service import (
+    PLAYER_LABELS,
+    ExternalPlayerName,
+    available_players,
+    launch_player,
+    player_available,
+)
 from ...services.transcode_service import (
     TEXT_SUBTITLE_CODECS,
     TrackInfo,
@@ -26,16 +34,17 @@ from ...services.transcode_service import (
     probe_tracks,
     transcode,
 )
-from ...services.vlc_service import launch_vlc, vlc_available
 from ...telegram.readers import TelegramReader
 from ..dependencies import get_reader
-from ..schemas import MediaTrackOut, MediaTracksOut
+from ..schemas import ExternalPlayerIn, ExternalPlayersOut, MediaTrackOut, MediaTracksOut
 
 router = APIRouter(prefix="/media", tags=["media"])
 _logger = logging.getLogger(__name__)
 
 _ALIGN = 4096  # Telegram requires GetFile offsets to be 4 KiB-aligned.
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_ASCII_PRINTABLE_MIN = 0x20
+_ASCII_PRINTABLE_MAX = 0x7E
 
 
 # In-flight stream producers, so they can be cancelled on app shutdown instead
@@ -167,27 +176,98 @@ async def _client_aware_stream(
             await source.aclose()
 
 
+# Literal "/streams/*" routes are declared before "/{chat_id}/{message_id}" so
+# they never collide with the integer path parameters.
+@router.get("/streams/active")
+async def streams_active_state() -> dict[str, bool]:
+    """Report whether a media stream is currently delivering.
+
+    The client's auto-lock timer polls this (only once GUI-idle) so an active
+    in-app or VLC playback defers the lock instead of dying mid-movie."""
+    return {"active": streams_active()}
+
+
+@router.post("/streams/reset", status_code=204)
+async def reset_active_streams() -> None:
+    """Tear down every in-flight media stream — called when the viewer closes (so
+    re-opening starts fresh) and before launching VLC (so it doesn't contend with
+    leftover built-in player downloads)."""
+    await reset_streams()
+
+
+@router.get("/external-players", response_model=ExternalPlayersOut)
+async def get_external_players() -> ExternalPlayersOut:
+    """Report which allowlisted external video players are installed on the host."""
+    return ExternalPlayersOut(**(await asyncio.to_thread(available_players)))
+
+
+class _RangeNotSatisfiableError(Exception):
+    """Raised when a syntactically valid Range header lies outside the media."""
+
+
+def _media_headers(chat_id: int, message_id: int, file_name: str | None) -> dict[str, str]:
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "ETag": f'"{chat_id}-{message_id}"',
+    }
+    if file_name:
+        headers["Content-Disposition"] = _content_disposition(file_name)
+    return headers
+
+
+@router.head("/{chat_id}/{message_id}")
+async def head_media(
+    chat_id: int,
+    message_id: int,
+    range_header: str | None = Header(default=None, alias="Range"),
+    reader: TelegramReader = Depends(get_reader),
+) -> Response:
+    """Return media metadata headers without starting a Telegram download."""
+    media = await reader.stream_media(chat_id, message_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="No media")
+
+    headers = _media_headers(chat_id, message_id, media.file_name)
+    try:
+        span = _parse_range(range_header, media.size)
+    except _RangeNotSatisfiableError:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{media.size}", "Accept-Ranges": "bytes"},
+        )
+    if span is None:
+        if media.size is not None:
+            headers["Content-Length"] = str(media.size)
+        return Response(status_code=200, media_type=media.mime_type, headers=headers)
+
+    start, end = span
+    headers["Content-Range"] = f"bytes {start}-{end}/{media.size}"
+    headers["Content-Length"] = str(end - start + 1)
+    return Response(status_code=206, media_type=media.mime_type, headers=headers)
+
+
 @router.get("/{chat_id}/{message_id}")
 async def stream_media(
     chat_id: int,
     message_id: int,
     range_header: str | None = Header(default=None, alias="Range"),
     reader: TelegramReader = Depends(get_reader),
-) -> StreamingResponse:
+) -> Response:
     media = await reader.stream_media(chat_id, message_id)
     if media is None:
         raise HTTPException(status_code=404, detail="No media")
 
     # Bytes are immutable per (chat, msg), so the webview may cache them hard.
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=31536000, immutable",
-        "ETag": f'"{chat_id}-{message_id}"',
-    }
-    if media.file_name:
-        headers["Content-Disposition"] = f'inline; filename="{_clean(media.file_name)}"'
+    headers = _media_headers(chat_id, message_id, media.file_name)
 
-    span = _parse_range(range_header, media.size)
+    try:
+        span = _parse_range(range_header, media.size)
+    except _RangeNotSatisfiableError:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{media.size}", "Accept-Ranges": "bytes"},
+        )
     if span is None:
         # No Content-Length on the full-file path: Telegram's reported size is
         # unreliable for some media (notably photos, where it can exceed the
@@ -219,7 +299,7 @@ async def stream_media(
 async def speedtest(
     chat_id: int,
     message_id: int,
-    mb: int = 32,
+    mb: int = Query(default=32, ge=1, le=256),
     reader: TelegramReader = Depends(get_reader),
 ) -> dict[str, object]:
     """Measure raw Telegram download throughput (no player back-pressure).
@@ -288,8 +368,8 @@ async def transcode_media(
     chat_id: int,
     message_id: int,
     hevc_ok: bool = False,
-    audio: int | None = None,
-    seek: float = 0.0,
+    audio: int | None = Query(default=None, ge=0),
+    seek: float = Query(default=0.0, ge=0.0, allow_inf_nan=False),
     reader: TelegramReader = Depends(get_reader),
 ) -> StreamingResponse:
     """Remux/transcode mkv/avi to fragmented MP4 the webview can play (no disk).
@@ -322,10 +402,10 @@ async def transcode_media(
 async def subtitle_track(
     chat_id: int,
     message_id: int,
-    index: int,
-    seek: float = 0.0,
-    dur: float | None = None,
-    window: float | None = None,
+    index: int = Path(..., ge=0),
+    seek: float = Query(default=0.0, ge=0.0, allow_inf_nan=False),
+    dur: float | None = Query(default=None, gt=0.0, allow_inf_nan=False),
+    window: float | None = Query(default=None, gt=0.0, le=1800.0, allow_inf_nan=False),
     reader: TelegramReader = Depends(get_reader),
 ) -> StreamingResponse:
     """Stream one embedded subtitle track (by stream index) as WebVTT.
@@ -358,21 +438,41 @@ async def subtitle_track(
     )
 
 
-@router.get("/streams/active")
-async def streams_active_state() -> dict[str, bool]:
-    """Report whether a media stream is currently delivering.
+async def _open_in_external_player(
+    chat_id: int,
+    message_id: int,
+    player: ExternalPlayerName,
+    request: Request,
+    reader: TelegramReader,
+) -> None:
+    label = PLAYER_LABELS[player]
+    if not await asyncio.to_thread(player_available, player):
+        raise HTTPException(status_code=503, detail=f"{label} is not installed")
+    media = await reader.stream_media(chat_id, message_id)
+    if media is None:
+        raise HTTPException(status_code=404, detail="No media")
+    base = str(request.base_url).rstrip("/")
+    url = f"{base}/api/v1/media/{chat_id}/{message_id}"
+    try:
+        await asyncio.to_thread(launch_player, player, url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=f"{label} is not installed") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to launch {label}") from exc
 
-    The client's auto-lock timer polls this (only once GUI-idle) so an active
-    in-app or VLC playback defers the lock instead of dying mid-movie."""
-    return {"active": streams_active()}
 
-
-@router.post("/streams/reset", status_code=204)
-async def reset_active_streams() -> None:
-    """Tear down every in-flight media stream — called when the viewer closes (so
-    re-opening starts fresh) and before launching VLC (so it doesn't contend with
-    leftover built-in player downloads)."""
-    await reset_streams()
+@router.post("/{chat_id}/{message_id}/external-player", status_code=204)
+async def open_in_external_player(
+    chat_id: int,
+    message_id: int,
+    payload: ExternalPlayerIn,
+    request: Request,
+    reader: TelegramReader = Depends(get_reader),
+) -> None:
+    """Launch an allowlisted external player (VLC, Frame Player, mpv, or IINA) on raw ``/media``."""
+    await _open_in_external_player(chat_id, message_id, payload.player, request, reader)
 
 
 @router.post("/{chat_id}/{message_id}/vlc", status_code=204)
@@ -382,23 +482,25 @@ async def open_in_vlc(
     request: Request,
     reader: TelegramReader = Depends(get_reader),
 ) -> None:
-    """Launch VLC to play this media via the local streaming server (no disk).
-
-    VLC reads the **raw** Range-seekable ``/media`` stream — it decodes mkv/avi
-    and HEVC natively and exposes every audio + subtitle track in its own menus,
-    so track switching works (the transcode path would collapse to one track).
-    """
-    if not vlc_available():
-        raise HTTPException(status_code=503, detail="VLC is not installed")
-    media = await reader.stream_media(chat_id, message_id)
-    if media is None:
-        raise HTTPException(status_code=404, detail="No media")
-    base = str(request.base_url).rstrip("/")
-    launch_vlc(f"{base}/api/v1/media/{chat_id}/{message_id}")
+    """Backward-compatible wrapper that launches VLC on raw ``/media``."""
+    await _open_in_external_player(chat_id, message_id, "vlc", request, reader)
 
 
-def _clean(name: str) -> str:
-    return name.replace('"', "").replace("\n", "").replace("\r", "")
+def _content_disposition(name: str) -> str:
+    """RFC 5987 ASCII-safe Content-Disposition header for Unicode filenames."""
+    cleaned = name.replace("\r", "").replace("\n", "").replace("\x00", "")
+    ascii_fallback = "".join(
+        (
+            ch
+            if _ASCII_PRINTABLE_MIN <= ord(ch) <= _ASCII_PRINTABLE_MAX and ch not in {'"', "\\"}
+            else "_"
+        )
+        for ch in cleaned
+    ).strip()
+    if not ascii_fallback:
+        ascii_fallback = "file"
+    encoded = quote(cleaned or ascii_fallback, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 
 
 def _parse_range(header: str | None, size: int | None) -> tuple[int, int] | None:
@@ -408,15 +510,20 @@ def _parse_range(header: str | None, size: int | None) -> tuple[int, int] | None
     if not match:
         return None
     start_s, end_s = match.group(1), match.group(2)
+    if start_s == "" and end_s == "":
+        return None
     if start_s == "":
-        if not end_s or int(end_s) == 0:
-            return None
-        start, end = max(0, size - int(end_s)), size - 1
+        suffix = int(end_s)
+        if suffix == 0 or size <= 0:
+            raise _RangeNotSatisfiableError
+        start, end = max(0, size - suffix), size - 1
     else:
         start = int(start_s)
         end = int(end_s) if end_s else size - 1
-    if start >= size or start > end:
-        return None
+        if end_s and start > end:
+            return None
+        if size <= 0 or start >= size:
+            raise _RangeNotSatisfiableError
     return start, min(end, size - 1)
 
 

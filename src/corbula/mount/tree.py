@@ -15,10 +15,14 @@ from __future__ import annotations
 
 import mimetypes
 import sys
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
+from ..services import revision as _library_revision
 from ..services.folder_service import FolderDTO, FolderItemDTO
 
 
@@ -33,6 +37,7 @@ class _Folders(Protocol):
         self, folder_id: int, new_parent_id: int | None, sort_order: int = ...
     ) -> bool: ...
     async def delete_folder(self, folder_id: int) -> bool: ...
+    async def delete_folder_if_empty(self, folder_id: int) -> bool: ...
     async def unlink_message_by_ref(
         self, folder_id: int, chat_id: int, message_id: int
     ) -> bool: ...
@@ -97,6 +102,10 @@ class NamePolicy:
     reserved_stems: frozenset[str]
     artifacts: frozenset[str]
     artifact_prefixes: tuple[str, ...]
+    case_sensitive: bool = False
+
+    def key(self, name: str) -> str:
+        return name if self.case_sensitive else name.lower()
 
     def split(self, path: str) -> list[str]:
         for alt in self.alt_separators:
@@ -110,8 +119,8 @@ class NamePolicy:
         if self.strip_trailing:
             cleaned = cleaned.rstrip(" .")
         cleaned = cleaned.strip()
-        stem = cleaned.split(".", 1)[0].upper()
-        if not cleaned or stem in self.reserved_stems:
+        stem = cleaned.split(".", 1)[0].rstrip(" ").upper()
+        if not cleaned or cleaned in {".", ".."} or stem in self.reserved_stems:
             return fallback
         return cleaned
 
@@ -132,6 +141,7 @@ WINDOWS_NAMES = NamePolicy(
     reserved_stems=frozenset(_RESERVED),
     artifacts=_WINDOWS_ARTIFACTS,
     artifact_prefixes=("$",),
+    case_sensitive=False,
 )
 
 POSIX_NAMES = NamePolicy(
@@ -143,9 +153,26 @@ POSIX_NAMES = NamePolicy(
     reserved_stems=frozenset(),
     artifacts=_POSIX_ARTIFACTS,
     artifact_prefixes=(".trash", "._"),  # gvfs/Finder trash + AppleDouble files
+    case_sensitive=True,
 )
 
-_ACTIVE = WINDOWS_NAMES if sys.platform == "win32" else POSIX_NAMES
+MACOS_NAMES = NamePolicy(
+    separator="/",
+    alt_separators=(),
+    forbidden="/",
+    min_char=1,
+    strip_trailing=False,
+    reserved_stems=frozenset(),
+    artifacts=_POSIX_ARTIFACTS,
+    artifact_prefixes=(".trash", "._"),
+    case_sensitive=False,
+)
+
+_ACTIVE = (
+    WINDOWS_NAMES
+    if sys.platform == "win32"
+    else (MACOS_NAMES if sys.platform == "darwin" else POSIX_NAMES)
+)
 
 
 def is_reserved_path(path: str) -> bool:
@@ -183,16 +210,18 @@ def _split_ext(name: str) -> tuple[str, str]:
     return name[:dot], name[dot:]
 
 
-def _unique(name: str, used: set[str], *, is_dir: bool) -> str:
-    if name.lower() not in used:
-        used.add(name.lower())
+def _unique(name: str, used: set[str], *, is_dir: bool, key_fn: Callable[[str], str]) -> str:
+    key = key_fn(name)
+    if key not in used:
+        used.add(key)
         return name
     stem, ext = (name, "") if is_dir else _split_ext(name)
     counter = 2
     while True:
         candidate = f"{stem} ({counter}){ext}"
-        if candidate.lower() not in used:
-            used.add(candidate.lower())
+        cand_key = key_fn(candidate)
+        if cand_key not in used:
+            used.add(cand_key)
             return candidate
         counter += 1
 
@@ -204,9 +233,7 @@ def _mtime(date_iso: str) -> float:
         return 0.0
 
 
-def _file_name(msg: _Message, message_id: int) -> str:
-    if msg.file_name:
-        return msg.file_name
+def _fallback_file_name(msg: _Message, message_id: int) -> str:
     ext = mimetypes.guess_extension(msg.mime_type or "") or ".bin"
     return f"{message_id}{ext}"
 
@@ -214,14 +241,49 @@ def _file_name(msg: _Message, message_id: int) -> str:
 class MountTree:
     """Resolve filesystem paths to bookmark folders / linked messages."""
 
-    def __init__(self, folders: _Folders, reader: _Reader, names: NamePolicy | None = None) -> None:
+    def __init__(
+        self,
+        folders: _Folders,
+        reader: _Reader,
+        names: NamePolicy | None = None,
+        *,
+        cache_ttl: float = 0.0,
+    ) -> None:
         self._folders = folders
         self._reader = reader
         self._names = names or _ACTIVE
+        self._cache_ttl = max(0.0, cache_ttl)
+        self._cache_lock = threading.Lock()
+        self._folders_cache: tuple[int, float, list[FolderDTO]] | None = None
+        self._files_cache: dict[int, tuple[int, float, list[FileEntry]]] = {}
 
     @property
     def names(self) -> NamePolicy:
         return self._names
+
+    def invalidate_cache(self) -> None:
+        """Drop cached folder/item metadata snapshots (thread-safe)."""
+        with self._cache_lock:
+            self._folders_cache = None
+            self._files_cache.clear()
+
+    async def _all_folders(self) -> list[FolderDTO]:
+        if self._cache_ttl <= 0:
+            return await self._folders.list_folders()
+        rev = _library_revision.current()
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._folders_cache
+            if cached is not None and cached[0] == rev and now - cached[1] < self._cache_ttl:
+                return list(cached[2])
+        folders = await self._folders.list_folders()
+        if _library_revision.current() == rev:
+            ts = time.monotonic()
+            with self._cache_lock:
+                self._folders_cache = (rev, ts, list(folders))
+                for fid in [k for k, v in self._files_cache.items() if v[0] != rev]:
+                    del self._files_cache[fid]
+        return folders
 
     def _parts(self, path: str) -> list[str]:
         return self._names.split(path)
@@ -231,14 +293,41 @@ class MountTree:
         return [f for f in folders if f.parent_id == parent_id]
 
     async def _file_entries(self, folder_id: int) -> list[FileEntry]:
+        rev = _library_revision.current() if self._cache_ttl > 0 else 0
+        if self._cache_ttl > 0:
+            now = time.monotonic()
+            with self._cache_lock:
+                cached = self._files_cache.get(folder_id)
+                if cached is not None and cached[0] == rev and now - cached[1] < self._cache_ttl:
+                    return list(cached[2])
         entries: list[FileEntry] = []
-        for item in await self._folders.list_items(folder_id):
-            msg = await self._reader.resolve_message(item.chat_id, item.message_id)
+        # Ascending id order keeps existing deduplicated names stable on new uploads.
+        items = sorted(await self._folders.list_items(folder_id), key=lambda item: item.id)
+        if not items:
+            if self._cache_ttl > 0 and _library_revision.current() == rev:
+                with self._cache_lock:
+                    self._files_cache[folder_id] = (rev, time.monotonic(), [])
+            return entries
+        refs = [(item.chat_id, item.message_id) for item in items]
+        batch_fn = getattr(self._reader, "resolve_messages", None)
+        resolved_map: dict[tuple[int, int], _Message | None]
+        if callable(batch_fn):
+            resolved_map = dict(await batch_fn(refs))
+        else:
+            resolved_map = {}
+            for chat_id, message_id in dict.fromkeys(refs):
+                resolved_map[(chat_id, message_id)] = await self._reader.resolve_message(
+                    chat_id, message_id
+                )
+        for item in items:
+            msg = resolved_map.get((item.chat_id, item.message_id))
             if msg is None:
                 continue  # message deleted on Telegram -> skip (reported missing in GUI)
+            fallback = _fallback_file_name(msg, item.message_id)
+            name = self._names.sanitize(msg.file_name, fallback) if msg.file_name else fallback
             entries.append(
                 FileEntry(
-                    name=_file_name(msg, item.message_id),
+                    name=name,
                     chat_id=item.chat_id,
                     message_id=item.message_id,
                     size=msg.size or 0,
@@ -246,6 +335,9 @@ class MountTree:
                     mime_type=msg.mime_type,
                 )
             )
+        if self._cache_ttl > 0 and _library_revision.current() == rev:
+            with self._cache_lock:
+                self._files_cache[folder_id] = (rev, time.monotonic(), list(entries))
         return entries
 
     def _dir_entries(
@@ -253,7 +345,12 @@ class MountTree:
     ) -> list[DirEntry]:
         return [
             DirEntry(
-                name=_unique(self._names.sanitize(f.name, f"folder-{f.id}"), used, is_dir=True),
+                name=_unique(
+                    self._names.sanitize(f.name, f"folder-{f.id}"),
+                    used,
+                    is_dir=True,
+                    key_fn=self._names.key,
+                ),
                 folder_id=f.id,
             )
             for f in self._children(folders, folder_id)
@@ -267,7 +364,7 @@ class MountTree:
             for entry in await self._file_entries(folder_id):
                 files.append(
                     FileEntry(
-                        name=_unique(entry.name, used, is_dir=False),
+                        name=_unique(entry.name, used, is_dir=False, key_fn=self._names.key),
                         chat_id=entry.chat_id,
                         message_id=entry.message_id,
                         size=entry.size,
@@ -278,7 +375,7 @@ class MountTree:
         return DirectoryListing(dirs=dirs, files=files)
 
     async def list_folder(self, folder_id: int | None) -> DirectoryListing:
-        folders = await self._folders.list_folders()
+        folders = await self._all_folders()
         return await self._listing(folders, folder_id)
 
     async def list_directory(self, path: str) -> DirectoryListing | None:
@@ -288,24 +385,38 @@ class MountTree:
         return await self.list_folder(resolved.folder_id)
 
     async def resolve(self, path: str) -> DirEntry | FileEntry | None:
+        if self._names.is_reserved(path):
+            return None
         parts = self._parts(path)
         if not parts:
             return DirEntry(name="", folder_id=None)
 
-        folders = await self._folders.list_folders()
+        folders = await self._all_folders()
+        resolved: DirEntry | None = None
         current: int | None = None
         for index, part in enumerate(parts):
-            listing = await self._listing(folders, current)
-            match = next((d for d in listing.dirs if d.name.lower() == part.lower()), None)
+            part_key = self._names.key(part)
+            used: set[str] = set()
+            dirs = self._dir_entries(folders, current, used)
+            match = next((d for d in dirs if self._names.key(d.name) == part_key), None)
             if match is not None:
+                resolved = match
                 current = match.folder_id
                 continue
-            if index == len(parts) - 1:
-                file = next((f for f in listing.files if f.name.lower() == part.lower()), None)
-                if file is not None:
-                    return file
+            if index == len(parts) - 1 and current is not None:
+                for entry in await self._file_entries(current):
+                    name = _unique(entry.name, used, is_dir=False, key_fn=self._names.key)
+                    if self._names.key(name) == part_key:
+                        return FileEntry(
+                            name=name,
+                            chat_id=entry.chat_id,
+                            message_id=entry.message_id,
+                            size=entry.size,
+                            mtime=entry.mtime,
+                            mime_type=entry.mime_type,
+                        )
             return None
-        return DirEntry(name=parts[-1], folder_id=current)
+        return resolved
 
     # -- writes (append-only) -------------------------------------------------
 
@@ -329,10 +440,12 @@ class MountTree:
         # Reuse an existing same-named child (Explorer copy-merge re-creates the
         # destination dir) instead of inserting a duplicate row.
         folders = await self._folders.list_folders()
+        name_key = self._names.key(name)
         for entry in self._dir_entries(folders, parent.folder_id, set()):
-            if entry.name.lower() == name.lower():
+            if self._names.key(entry.name) == name_key:
                 return entry
         folder = await self._folders.create_folder(name=name, parent_id=parent.folder_id)
+        self.invalidate_cache()
         return DirEntry(name=name, folder_id=folder.id)
 
     async def upload_target(self, path: str) -> tuple[int, str] | None:
@@ -353,17 +466,25 @@ class MountTree:
         target = await self.resolve(path)
         if parent is None or parent.folder_id is None or not isinstance(target, FileEntry):
             return False
-        return await self._folders.unlink_message_by_ref(
+        ok = await self._folders.unlink_message_by_ref(
             parent.folder_id, target.chat_id, target.message_id
         )
+        if ok:
+            self.invalidate_cache()
+        return ok
 
     async def delete_directory(self, path: str) -> bool:
         target = await self.resolve(path)
         if not isinstance(target, DirEntry) or target.folder_id is None:
             return False
-        return await self._folders.delete_folder(target.folder_id)
+        ok = await self._folders.delete_folder_if_empty(target.folder_id)
+        if ok:
+            self.invalidate_cache()
+        return ok
 
     async def rename_directory(self, old_path: str, new_path: str) -> bool:
+        if self._names.is_reserved(new_path):
+            return False
         target = await self.resolve(old_path)
         if not isinstance(target, DirEntry) or target.folder_id is None:
             return False
@@ -372,10 +493,13 @@ class MountTree:
         if new_parent is None:
             return False
         old_parent_id = old_parent.folder_id if old_parent is not None else None
-        if new_parent.folder_id != old_parent_id and not await self._folders.move_folder(
-            target.folder_id, new_parent.folder_id
-        ):
-            return False
+        if new_parent.folder_id != old_parent_id:
+            if not await self._folders.move_folder(target.folder_id, new_parent.folder_id):
+                return False
+            self.invalidate_cache()
         if new_name == old_name:
             return True
-        return await self._folders.rename_folder(target.folder_id, new_name)
+        ok = await self._folders.rename_folder(target.folder_id, new_name)
+        if ok:
+            self.invalidate_cache()
+        return ok

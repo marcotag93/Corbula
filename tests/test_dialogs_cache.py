@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from corbula.telegram.client import FloodGate
 from corbula.telegram.readers import TelegramReader
 
 pytestmark = pytest.mark.asyncio
@@ -41,6 +42,7 @@ class _DialogClient:
 class _FakeManager:
     def __init__(self, client: _DialogClient) -> None:
         self._client = client
+        self.flood_gate = FloodGate()
 
     async def get(self) -> _DialogClient:
         return self._client

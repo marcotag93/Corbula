@@ -19,11 +19,16 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import shutil
+import subprocess
+import sys
 import time
 from asyncio.subprocess import PIPE
-from collections.abc import AsyncGenerator, Callable, Hashable
+from collections import deque
+from collections.abc import AsyncGenerator, Callable, Hashable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from .mkv_filter import filter_mkv
 
@@ -33,6 +38,8 @@ FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 _OUT_CHUNK = 1 << 18  # 256 KiB
 _PROBE_LIMIT = 1 << 21  # 2 MiB buffered for codec detection (probe is best-effort)
+_FFPROBE_TIMEOUT = 15.0  # seconds
+_STDERR_MAX_BYTES = 16 * 1024  # cap buffered subprocess stderr (ring tail)
 _GOP = "48"  # keyframe interval on re-encode, so fragments flush quickly
 _COPYABLE_AUDIO = ("aac", "mp3")
 _SENTINEL = object()
@@ -48,6 +55,24 @@ ChunkFactory = Callable[[int], AsyncGenerator[bytes, None]]
 
 def ffmpeg_available() -> bool:
     return shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None
+
+
+def _subprocess_kwargs() -> dict[str, Any]:
+    """Suppress Windows console/Terminal windows for ffmpeg and ffprobe."""
+    if not sys.platform.startswith("win"):
+        return {}
+    kwargs: dict[str, Any] = {}
+    no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if no_window:
+        kwargs["creationflags"] = no_window
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    startf_use = int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0))
+    if startupinfo_cls is not None and startf_use:
+        info = startupinfo_cls()
+        info.dwFlags |= startf_use
+        info.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = info
+    return kwargs
 
 
 _COPYABLE_VIDEO = {"h264"}
@@ -157,6 +182,7 @@ async def _ffprobe_raw(blob: bytes) -> bytes:
         stdin=PIPE,
         stdout=PIPE,
         stderr=PIPE,
+        **_subprocess_kwargs(),
     )
     assert proc.stdin is not None and proc.stdout is not None
 
@@ -164,19 +190,32 @@ async def _ffprobe_raw(blob: bytes) -> bytes:
         try:
             proc.stdin.write(blob)  # type: ignore[union-attr]
             await proc.stdin.drain()  # type: ignore[union-attr]
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
             pass
         finally:
             with contextlib.suppress(Exception):
                 proc.stdin.close()  # type: ignore[union-attr]
 
-    errbuf: list[bytes] = []
+    errbuf: deque[bytes] = deque()
     feeder = asyncio.create_task(_feed())
     err_task = asyncio.create_task(_drain_stderr(proc.stderr, errbuf))
+    raw = b""
+    timed_out = False
     try:
-        raw = await proc.stdout.read()
-        await proc.wait()
+
+        async def _collect() -> bytes:
+            out = await proc.stdout.read()  # type: ignore[union-attr]
+            await proc.wait()
+            return out
+
+        raw = await asyncio.wait_for(_collect(), timeout=_FFPROBE_TIMEOUT)
+    except TimeoutError:
+        timed_out = True
+        logger.warning("ffprobe timed out after %.1fs", _FFPROBE_TIMEOUT)
+        await _terminate(proc)
     finally:
+        if proc.returncode is None:
+            await _terminate(proc)
         feeder.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await feeder
@@ -184,7 +223,7 @@ async def _ffprobe_raw(blob: bytes) -> bytes:
             await err_task
         # Release the ffprobe pipe transports now, not on GC.
         _close_proc(proc)
-    if not raw:
+    if not raw and not timed_out:
         err = b"".join(errbuf).decode("utf-8", "replace").strip()
         logger.warning(
             "ffprobe produced no output (exit=%s): %s", proc.returncode, err or "(no stderr)"
@@ -226,14 +265,23 @@ def _parse_duration(raw: bytes) -> float | None:
     except (ValueError, TypeError):
         return None
     try:
-        return float(fmt["duration"])
+        val = float(fmt["duration"])
     except (KeyError, ValueError, TypeError):
         return None
+    return val if math.isfinite(val) and val > 0 else None
 
 
 def _seek_offset(seek_seconds: float, duration: float | None, size: int | None) -> int | None:
     """Estimate the byte offset for ``seek_seconds`` from duration + size."""
-    if seek_seconds <= 0 or not duration or duration <= 0 or not size:
+    if (
+        not math.isfinite(seek_seconds)
+        or seek_seconds <= 0
+        or duration is None
+        or not math.isfinite(duration)
+        or duration <= 0
+        or not size
+        or size <= 0
+    ):
         return None
     return max(0, min(size - 1, int(size * seek_seconds / duration)))
 
@@ -296,16 +344,36 @@ async def _feed_queue(
             stdin.close()
 
 
-async def _drain_stderr(stderr: asyncio.StreamReader | None, sink: list[bytes]) -> None:
-    """Collect a subprocess' stderr so failures can be logged, not swallowed."""
+async def _drain_stderr(
+    stderr: asyncio.StreamReader | None,
+    sink: deque[bytes],
+    max_bytes: int = _STDERR_MAX_BYTES,
+) -> None:
+    """Collect the trailing ``max_bytes`` of subprocess stderr so failures log without OOM."""
     if stderr is None:
         return
+    total = 0
     with contextlib.suppress(Exception):
         while True:
             line = await stderr.read(4096)
             if not line:
                 break
+            if len(line) >= max_bytes:
+                sink.clear()
+                sink.append(line[-max_bytes:])
+                total = max_bytes
+                continue
             sink.append(line)
+            total += len(line)
+            while total > max_bytes and sink:
+                overflow = total - max_bytes
+                head = sink[0]
+                if len(head) <= overflow:
+                    sink.popleft()
+                    total -= len(head)
+                else:
+                    sink[0] = head[overflow:]
+                    total -= overflow
 
 
 async def _enqueue_stream(
@@ -351,7 +419,8 @@ async def probe_tracks(
         await src.aclose()
     raw = await _ffprobe_raw(b"".join(prefix))
     tracks, duration = _parse_tracks(raw), _parse_duration(raw)
-    _probe_cache_put(cache_key, ProbeResult(tuple(tracks), duration))
+    if tracks or duration is not None:
+        _probe_cache_put(cache_key, ProbeResult(tuple(tracks), duration))
     return tracks, duration
 
 
@@ -363,10 +432,11 @@ async def _pump(src: AsyncGenerator[bytes, None], args: list[str]) -> AsyncGener
         stdin=PIPE,
         stdout=PIPE,
         stderr=PIPE,
+        **_subprocess_kwargs(),
     )
     assert proc.stdin is not None and proc.stdout is not None
 
-    errbuf: list[bytes] = []
+    errbuf: deque[bytes] = deque()
     err_task = asyncio.create_task(_drain_stderr(proc.stderr, errbuf))
     enqueue_task = asyncio.create_task(_enqueue_stream(src, queue))
     feeder = asyncio.create_task(_feed_queue(proc.stdin, queue))
@@ -403,50 +473,61 @@ async def transcode(
     size: int | None = None,
     cache_key: Hashable | None = None,
 ) -> AsyncGenerator[bytes, None]:
-    src = filter_mkv(make_chunks)
-    prefix: list[bytes] = []
-    buffered = 0
-    fetch_start = time.monotonic()
-    try:
-        async for chunk in src:
-            prefix.append(chunk)
-            buffered += len(chunk)
-            if buffered >= _PROBE_LIMIT:
-                break
-    except BaseException:
-        await src.aclose()
-        raise
-
-    fetch_secs = max(time.monotonic() - fetch_start, 1e-6)
-    logger.info(
-        "transcode: prefetched %.1f MiB in %.2fs (%.1f Mbit/s, unthrottled)",
-        buffered / 1048576,
-        fetch_secs,
-        buffered * 8 / 1e6 / fetch_secs,
-    )
-    # The prefix is fed to ffmpeg regardless, so it is always pulled; the cache
-    # only spares the ffprobe spawn (re-opens, audio switches).
     cached = _probe_cache_get(cache_key)
-    if cached is not None:
+    fast_seek = (
+        _seek_offset(seek_seconds, cached.duration, size)
+        if seek_seconds > 0 and cached is not None
+        else None
+    )
+    if fast_seek is not None and cached is not None:
+        # Cache hit on a mid-file seek (e.g. audio switch): skip the 2 MiB head
+        # prefetch and jump straight to the seeked stream.
         tracks = list(cached.tracks)
-        duration = cached.duration
+        combined = filter_mkv(make_chunks, seek_to=fast_seek)
     else:
-        head_raw = await _ffprobe_raw(b"".join(prefix))
-        tracks = _parse_tracks(head_raw)
-        duration = _parse_duration(head_raw)
-        _probe_cache_put(cache_key, ProbeResult(tuple(tracks), duration))
+        src = filter_mkv(make_chunks)
+        prefix: list[bytes] = []
+        buffered = 0
+        fetch_start = time.monotonic()
+        try:
+            async for chunk in src:
+                prefix.append(chunk)
+                buffered += len(chunk)
+                if buffered >= _PROBE_LIMIT:
+                    break
+        except BaseException:
+            await src.aclose()
+            raise
+
+        fetch_secs = max(time.monotonic() - fetch_start, 1e-6)
+        logger.info(
+            "transcode: prefetched %.1f MiB in %.2fs (%.1f Mbit/s, unthrottled)",
+            buffered / 1048576,
+            fetch_secs,
+            buffered * 8 / 1e6 / fetch_secs,
+        )
+        if cached is not None:
+            tracks = list(cached.tracks)
+            duration = cached.duration
+        else:
+            head_raw = await _ffprobe_raw(b"".join(prefix))
+            tracks = _parse_tracks(head_raw)
+            duration = _parse_duration(head_raw)
+            if tracks or duration is not None:
+                _probe_cache_put(cache_key, ProbeResult(tuple(tracks), duration))
+
+        # Resume near a position by re-opening the source seeked past the header,
+        # rather than re-downloading from the start. Falls back to a clean start.
+        seek_to = _seek_offset(seek_seconds, duration, size)
+        if seek_to is not None:
+            await src.aclose()
+            combined = filter_mkv(make_chunks, seek_to=seek_to)
+        else:
+            combined = _chain(prefix, src)
+
     video_codec = next((t.codec for t in tracks if t.kind == "video"), None)
     audio_map, audio_codec = _select_audio(tracks, audio_index)
     codec_args = _codec_args(video_codec, audio_codec, hevc_copy=hevc_copy)
-
-    # Resume near a position by re-opening the source seeked past the header,
-    # rather than re-downloading from the start. Falls back to a clean start.
-    seek_to = _seek_offset(seek_seconds, duration, size)
-    if seek_to is not None:
-        await src.aclose()
-        combined = filter_mkv(make_chunks, seek_to=seek_to)
-    else:
-        combined = _chain(prefix, src)
 
     args = [
         FFMPEG,
@@ -580,7 +661,7 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
     _close_proc(proc)
 
 
-def _log_ffmpeg_result(produced: int, returncode: int | None, errbuf: list[bytes]) -> None:
+def _log_ffmpeg_result(produced: int, returncode: int | None, errbuf: Iterable[bytes]) -> None:
     err = b"".join(errbuf).decode("utf-8", "replace").strip()
     log = logger.warning if (produced == 0 or returncode not in (0, None)) else logger.info
     log(

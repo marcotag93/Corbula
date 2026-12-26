@@ -1,4 +1,4 @@
-﻿"""Tests for the mount path/name resolution over bookmark folders."""
+"""Tests for the mount path/name resolution over bookmark folders."""
 
 from __future__ import annotations
 
@@ -316,3 +316,209 @@ async def test_rename_directory_rejects_missing(db: Database) -> None:
     folders = FolderService(db=db)
     tree = MountTree(folders, _FakeReader({}), names=WINDOWS_NAMES)
     assert await tree.rename_directory("\\Ghost", "\\Other") is False
+
+
+async def test_rename_directory_rejects_reserved_target(db: Database) -> None:
+    folders = FolderService(db=db)
+    await folders.create_folder(name="Safe")
+    tree = MountTree(folders, _FakeReader({}), names=WINDOWS_NAMES)
+    assert await tree.rename_directory("\\Safe", "\\$Recycle.Bin") is False
+    assert [f.name for f in await folders.list_folders()] == ["Safe"]
+
+
+async def test_file_names_are_sanitized_including_reserved_and_dots(db: Database) -> None:
+    folders = FolderService(db=db)
+    folder = await folders.create_folder(name="Docs")
+    for mid in (1, 2, 3, 4, 5):
+        await folders.link_message(folder.id, chat_id=10, message_id=mid)
+
+    reader = _FakeReader(
+        {
+            (10, 1): _Msg(file_name="a/b:c?.txt", mime_type="text/plain", size=1),
+            (10, 2): _Msg(file_name="CON.txt", mime_type="text/plain", size=1),
+            (10, 3): _Msg(file_name="CON .txt", mime_type="text/plain", size=1),
+            (10, 4): _Msg(file_name=".", mime_type="application/octet-stream", size=1),
+            (10, 5): _Msg(file_name="..", mime_type="application/octet-stream", size=1),
+        }
+    )
+    win_tree = MountTree(folders, reader, names=WINDOWS_NAMES)
+    win_names = [f.name for f in (await win_tree.list_folder(folder.id)).files]
+    assert win_names[0] == "a_b_c_.txt"
+    assert win_names[1].startswith("2.")
+    assert win_names[2].startswith("3.")
+    assert win_names[3].startswith("4.")
+    assert win_names[4].startswith("5.")
+
+    posix_tree = MountTree(folders, reader, names=POSIX_NAMES)
+    posix_names = [f.name for f in (await posix_tree.list_folder(folder.id)).files]
+    assert posix_names[0] == "a_b:c?.txt"
+    assert posix_names[3] not in {".", ".."}
+    assert posix_names[4] not in {".", ".."}
+
+
+async def test_duplicate_file_names_stay_stable_in_ascending_id_order(db: Database) -> None:
+    folders = FolderService(db=db)
+    folder = await folders.create_folder(name="Stable")
+    await folders.link_message(folder.id, chat_id=10, message_id=1)
+    await folders.link_message(folder.id, chat_id=10, message_id=2)
+    reader = _FakeReader(
+        {
+            (10, 1): _Msg(file_name="clip.mp4", mime_type="video/mp4", size=1),
+            (10, 2): _Msg(file_name="clip.mp4", mime_type="video/mp4", size=2),
+            (10, 3): _Msg(file_name="clip.mp4", mime_type="video/mp4", size=3),
+        }
+    )
+    tree = MountTree(folders, reader, names=WINDOWS_NAMES)
+    before = {f.message_id: f.name for f in (await tree.list_folder(folder.id)).files}
+    assert before == {1: "clip.mp4", 2: "clip (2).mp4"}
+
+    await folders.link_message(folder.id, chat_id=10, message_id=3)
+    after = {f.message_id: f.name for f in (await tree.list_folder(folder.id)).files}
+    assert after == {1: "clip.mp4", 2: "clip (2).mp4", 3: "clip (3).mp4"}
+
+
+async def test_posix_tree_is_case_sensitive_while_windows_and_macos_are_not(db: Database) -> None:
+    from corbula.mount.tree import MACOS_NAMES
+
+    folders = FolderService(db=db)
+    folder = await folders.create_folder(name="Box")
+    await folders.link_message(folder.id, chat_id=10, message_id=1)
+    await folders.link_message(folder.id, chat_id=10, message_id=2)
+    reader = _FakeReader(
+        {
+            (10, 1): _Msg(file_name="Clip.mp4", mime_type="video/mp4", size=1),
+            (10, 2): _Msg(file_name="clip.mp4", mime_type="video/mp4", size=2),
+        }
+    )
+
+    posix_tree = MountTree(folders, reader, names=POSIX_NAMES)
+    posix_listing = await posix_tree.list_folder(folder.id)
+    assert [f.name for f in posix_listing.files] == ["Clip.mp4", "clip.mp4"]
+    assert await posix_tree.resolve("/box/Clip.mp4") is None
+    assert await posix_tree.resolve("/Box/clip.mp4") is not None
+
+    mac_tree = MountTree(folders, reader, names=MACOS_NAMES)
+    mac_listing = await mac_tree.list_folder(folder.id)
+    assert [f.name for f in mac_listing.files] == ["Clip.mp4", "clip (2).mp4"]
+    assert await mac_tree.resolve("/box/clip.mp4") is not None
+
+
+async def test_delete_directory_refuses_non_empty_folder(db: Database) -> None:
+    folders = FolderService(db=db)
+    parent = await folders.create_folder(name="Parent")
+    await folders.link_message(parent.id, chat_id=10, message_id=1)
+    tree = MountTree(folders, _FakeReader({}), names=WINDOWS_NAMES)
+
+    assert await tree.delete_directory("\\Parent") is False
+    assert [f.name for f in await folders.list_folders()] == ["Parent"]
+
+
+async def test_resolve_skips_files_in_ancestor_folders_and_preserves_dir_precedence(
+    db: Database,
+) -> None:
+    folders = FolderService(db=db)
+    top = await folders.create_folder(name="Top")
+    mid = await folders.create_folder(name="Mid", parent_id=top.id)
+    leaf = await folders.create_folder(name="Leaf", parent_id=mid.id)
+    await folders.create_folder(name="Sub", parent_id=leaf.id)
+
+    # Populate files in every ancestor AND a colliding file named "Sub" inside Leaf.
+    await folders.link_message(top.id, chat_id=10, message_id=1)
+    await folders.link_message(mid.id, chat_id=10, message_id=2)
+    await folders.link_message(leaf.id, chat_id=10, message_id=3)
+    await folders.link_message(leaf.id, chat_id=10, message_id=4)
+
+    class _TrackingBatchReader:
+        def __init__(self) -> None:
+            self._msgs = {
+                (10, 1): _Msg(file_name="top.bin", mime_type=None, size=1),
+                (10, 2): _Msg(file_name="mid.bin", mime_type=None, size=2),
+                (10, 3): _Msg(file_name="Sub", mime_type=None, size=3),
+                (10, 4): _Msg(file_name="target.mkv", mime_type="video/x-matroska", size=4),
+            }
+            self.batches: list[list[tuple[int, int]]] = []
+
+        async def resolve_messages(
+            self, refs: list[tuple[int, int]]
+        ) -> dict[tuple[int, int], _Msg]:
+            self.batches.append(list(refs))
+            return {k: self._msgs[k] for k in refs if k in self._msgs}
+
+    reader = _TrackingBatchReader()
+    tree = MountTree(folders, reader, names=WINDOWS_NAMES)  # type: ignore[arg-type]
+
+    # Resolving a nested directory never resolves any files at all and preserves canonical case.
+    sub_dir = await tree.resolve("\\top\\mid\\leaf\\sub")
+    assert isinstance(sub_dir, DirEntry)
+    assert sub_dir.name == "Sub"
+    assert reader.batches == []
+
+    # Resolving a nested file resolves ONLY the leaf folder's files (in one batch),
+    # never Top or Mid.
+    target = await tree.resolve("\\Top\\Mid\\Leaf\\target.mkv")
+    assert isinstance(target, FileEntry)
+    assert target.message_id == 4
+    assert reader.batches == [[(10, 3), (10, 4)]]
+
+    # Directory-vs-file name collision still deduplicates the file to "Sub (2)".
+    reader.batches.clear()
+    colliding = await tree.resolve("\\Top\\Mid\\Leaf\\Sub (2)")
+    assert isinstance(colliding, FileEntry)
+    assert colliding.message_id == 3
+    assert reader.batches == [[(10, 3), (10, 4)]]
+
+
+async def test_resolve_fast_rejects_reserved_paths_without_db_or_reader_calls() -> None:
+    class _ForbiddenFolders:
+        async def list_folders(self) -> list[object]:
+            raise AssertionError("list_folders must not be called for reserved paths")
+
+        async def list_items(self, folder_id: int) -> list[object]:
+            raise AssertionError("list_items must not be called for reserved paths")
+
+    class _ForbiddenReader:
+        async def resolve_message(self, chat_id: int, message_id: int) -> _Msg | None:
+            raise AssertionError("resolve_message must not be called for reserved paths")
+
+    tree = MountTree(_ForbiddenFolders(), _ForbiddenReader(), names=WINDOWS_NAMES)  # type: ignore[arg-type]
+    assert await tree.resolve("\\$Recycle.Bin") is None
+    assert await tree.resolve("\\Movies\\desktop.ini") is None
+    assert await tree.resolve("\\System Volume Information\\IndexerVolumeGuid") is None
+
+
+async def test_tree_cache_deduplicates_sidecar_probes_and_invalidates_on_revision(
+    db: Database,
+) -> None:
+    folders = FolderService(db=db)
+    movies = await folders.create_folder(name="Movies")
+    await folders.link_message(movies.id, chat_id=10, message_id=1)
+
+    class _CountingReader:
+        def __init__(self) -> None:
+            self._msgs = {
+                (10, 1): _Msg(file_name="film.mkv", mime_type="video/x-matroska", size=100),
+                (10, 2): _Msg(file_name="film.srt", mime_type="text/plain", size=20),
+            }
+            self.batches: list[list[tuple[int, int]]] = []
+
+        async def resolve_messages(
+            self, refs: list[tuple[int, int]]
+        ) -> dict[tuple[int, int], _Msg]:
+            self.batches.append(list(refs))
+            return {k: self._msgs[k] for k in refs if k in self._msgs}
+
+    reader = _CountingReader()
+    tree = MountTree(folders, reader, names=WINDOWS_NAMES, cache_ttl=5.0)  # type: ignore[arg-type]
+
+    assert isinstance(await tree.resolve("\\Movies\\film.mkv"), FileEntry)
+    for sidecar in ("film.srt", "film.ass", "film.sub", "film.vtt", "folder.jpg"):
+        assert await tree.resolve(f"\\Movies\\{sidecar}") is None
+    # All sidecar probes reused the cached directory snapshot (1 resolve_messages batch total).
+    assert len(reader.batches) == 1
+
+    # Adding a new bookmark bumps the process revision and invalidates the tree cache immediately.
+    await folders.link_message(movies.id, chat_id=10, message_id=2)
+    sub = await tree.resolve("\\Movies\\film.srt")
+    assert isinstance(sub, FileEntry)
+    assert sub.message_id == 2
+    assert len(reader.batches) == 2

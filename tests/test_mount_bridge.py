@@ -92,3 +92,60 @@ def test_stop_is_idempotent_and_closes_loop() -> None:
     loop_thread.stop()
     assert loop_thread.loop.is_closed()
     loop_thread.stop()  # second call must be a no-op, not raise
+
+
+def test_default_cancel_on_timeout_cancels_the_coroutine() -> None:
+    loop_thread = LoopThread()
+    cancelled = threading.Event()
+    try:
+
+        async def hang() -> None:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with pytest.raises(TimeoutError):
+            loop_thread.bridge().run(hang(), timeout=0.05)
+        assert cancelled.wait(1.0) is True
+    finally:
+        loop_thread.stop()
+
+
+@pytest.mark.asyncio
+async def test_same_loop_call_raises_without_deadlock_or_coro_leak() -> None:
+    from corbula.mount.bridge import AsyncBridge
+
+    bridge = AsyncBridge(asyncio.get_running_loop())
+
+    async def noop() -> int:
+        return 1
+
+    with pytest.raises(RuntimeError, match="bridged event loop"):
+        bridge.run(noop())
+
+
+def test_closed_loop_raises_and_closes_coro() -> None:
+    loop_thread = LoopThread()
+    bridge = loop_thread.bridge()
+    loop_thread.stop()
+
+    async def noop() -> int:
+        return 1
+
+    with pytest.raises(RuntimeError):
+        bridge.run(noop())
+
+
+def test_stop_skips_close_when_thread_still_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop_thread = LoopThread()
+    try:
+        monkeypatch.setattr(loop_thread._thread, "join", lambda timeout=None: None)
+        monkeypatch.setattr(loop_thread._thread, "is_alive", lambda: True)
+        loop_thread.stop()
+        assert not loop_thread.loop.is_closed()
+    finally:
+        monkeypatch.undo()
+        loop_thread.stop()
+        assert loop_thread.loop.is_closed()

@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..services.folder_service import FolderService
-from ..services.settings_service import SettingsService
+from ..services.settings_service import SettingsService, normalize_mountpoint
+from ..services.storage_service import StorageService
+from ..services.upload_service import UploadService
 from ..telegram.readers import TelegramReader
-from .activity import was_read_within
+from .activity import was_active_within
 from .backend import backend_available
 from .manager import MountManager
 from .notices import drain_notices
@@ -63,9 +66,23 @@ class MountStartTimeoutError(RuntimeError):
 
 
 class MountService:
-    def __init__(self, settings: SettingsService | None = None) -> None:
+    def __init__(
+        self,
+        settings: SettingsService | None = None,
+        on_sync_op: Callable[[], None] | None = None,
+        folders: FolderService | None = None,
+        reader: TelegramReader | None = None,
+        storage: StorageService | None = None,
+        uploader: UploadService | None = None,
+    ) -> None:
         self._settings = settings or SettingsService()
+        self._on_sync_op = on_sync_op
+        self._folders = folders
+        self._reader = reader
+        self._storage = storage
+        self._uploader = uploader
         self._manager: MountManager | None = None
+        self._lock = asyncio.Lock()
 
     def status(self) -> MountStatus:
         mounted = self._manager is not None and self._manager.is_mounted
@@ -80,42 +97,71 @@ class MountService:
         return await self._settings.get_mount_drive()
 
     async def mount(self, drive: str | None = None) -> MountStatus:
-        if not backend_available():
-            raise MountNotAvailableError
-        if self._manager is not None and self._manager.is_mounted:
+        async with self._lock:
+            if not backend_available():
+                raise MountNotAvailableError
+            if self._manager is not None:
+                if self._manager.is_mounted:
+                    return self.status()
+                # Backend died unexpectedly: clean up stale handles before remounting.
+                stale = self._manager
+                try:
+                    await asyncio.to_thread(stale.unmount)
+                finally:
+                    self._manager = None
+            loop = get_app_loop()
+            if loop is None:
+                raise MountLoopUnavailableError
+            raw_target = (drive or await self._settings.get_mount_drive()).strip()
+            target = normalize_mountpoint(raw_target)
+            manager = MountManager(
+                mountpoint=target,
+                loop=loop,
+                folders=self._folders or FolderService(on_sync_op=self._on_sync_op),
+                reader=self._reader or TelegramReader(),
+                uploader=self._uploader,
+                storage=self._storage,
+            )
+            # The backend's start() blocks while the host issues callbacks that
+            # marshal back onto this loop; run it off-loop so the loop stays free.
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(manager.mount), timeout=_MOUNT_START_TIMEOUT
+                )
+            except TimeoutError as exc:
+                # Bring-up hung: tear down so no volume is left orphaned.
+                await asyncio.to_thread(manager.unmount)
+                raise MountStartTimeoutError from exc
+            except asyncio.CancelledError:
+                await asyncio.to_thread(manager.unmount)
+                raise
+            self._manager = manager
+            await self._settings.set_mount_drive(target)
             return self.status()
-        loop = get_app_loop()
-        if loop is None:
-            raise MountLoopUnavailableError
-        target = (drive or await self._settings.get_mount_drive()).strip()
-        await self._settings.set_mount_drive(target)
-        manager = MountManager(
-            mountpoint=target,
-            loop=loop,
-            folders=FolderService(),
-            reader=TelegramReader(),
-        )
-        # The backend's start() blocks while the host issues callbacks that
-        # marshal back onto this loop; run it off-loop so the loop stays free.
-        try:
-            await asyncio.wait_for(asyncio.to_thread(manager.mount), timeout=_MOUNT_START_TIMEOUT)
-        except TimeoutError as exc:
-            # Bring-up hung: tear down so no volume is left orphaned.
-            await asyncio.to_thread(manager.unmount)
-            raise MountStartTimeoutError from exc
-        self._manager = manager
-        return self.status()
 
     async def unmount(self) -> MountStatus:
-        if self._manager is not None:
-            await asyncio.to_thread(self._manager.unmount)
-        return self.status()
+        async with self._lock:
+            manager = self._manager
+            if manager is not None:
+                # Cancel in-flight mount uploads before stopping the driver so
+                # worker threads blocked in finalize() unwind cleanly.
+                cancel_mount = getattr(self._uploader, "cancel_mount_uploads", None)
+                if callable(cancel_mount):
+                    try:
+                        await cancel_mount()
+                    except Exception:
+                        logger.exception("Failed to cancel active mount uploads before unmount")
+                try:
+                    await asyncio.to_thread(manager.unmount)
+                finally:
+                    self._manager = None
+            return self.status()
 
     def active(self) -> bool:
-        """True while the drive is mounted and being actively read, so the GUI
-        defers auto-lock (which unmounts) instead of cutting off a live read."""
+        """True while the drive is mounted and being actively read or written,
+        so the GUI defers auto-lock (which unmounts) instead of cutting off live I/O."""
         mounted = self._manager is not None and self._manager.is_mounted
-        return mounted and was_read_within(_MOUNT_ACTIVE_WINDOW)
+        return mounted and was_active_within(_MOUNT_ACTIVE_WINDOW)
 
     def notices(self) -> list[str]:
         """Drain user-facing notices raised by mount callbacks (e.g. a copy was

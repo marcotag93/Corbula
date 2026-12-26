@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -12,6 +13,36 @@ from sqlalchemy.pool import StaticPool
 
 from corbula.db.models import Base
 from corbula.db.session import Database
+
+
+def pytest_configure() -> None:
+    # Prevent Python 3.11's get_event_loop() inside pytest-asyncio from silently
+    # allocating an unclosed default ProactorEventLoop on the main thread.
+    asyncio.set_event_loop(None)
+
+
+@pytest.fixture(autouse=True)
+def _block_os_app_launches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from spawning host GUI apps (Photos, Explorer, VLC, Frame)."""
+    from corbula.api.v1 import media
+    from corbula.services import (
+        download_service,
+        external_player_service,
+        update_service,
+        vlc_service,
+    )
+
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Tests must mock host OS app/file launches")
+
+    monkeypatch.setattr(download_service, "_open_with_default_app", _forbid)
+    monkeypatch.setattr(download_service, "_open_in_file_manager", _forbid)
+    monkeypatch.setattr(external_player_service, "launch_player", _forbid)
+    monkeypatch.setattr(external_player_service, "launch_vlc", _forbid)
+    monkeypatch.setattr(vlc_service, "launch_vlc", _forbid)
+    monkeypatch.setattr(media, "launch_player", _forbid)
+    monkeypatch.setattr(update_service, "_open_release_in_browser", _forbid)
+    monkeypatch.setattr(update_service, "_spawn_update_process", _forbid)
 
 
 class _InMemoryDatabase(Database):

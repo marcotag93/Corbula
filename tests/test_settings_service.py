@@ -49,6 +49,23 @@ async def test_blank_string_clears_override(db: Database, tmp_path: Path) -> Non
     assert cleared.is_custom is False
 
 
+async def test_downloads_path_rejects_root_data_dir_and_files(db: Database, tmp_path: Path) -> None:
+    service = SettingsService(db=db, settings=_settings(tmp_path))
+    root = Path(tmp_path.anchor)
+    with pytest.raises(ValueError, match="root"):
+        await service.set_downloads_path(str(root))
+    with pytest.raises(ValueError, match="data directory"):
+        await service.set_downloads_path(str(tmp_path))
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_bytes(b"x")
+    with pytest.raises(ValueError, match="directory"):
+        await service.set_downloads_path(str(regular_file))
+    with pytest.raises(ValueError, match="invalid"):
+        await service.set_downloads_path(f"{tmp_path}/bad\x00dir")
+    with pytest.raises(ValueError, match="absolute"):
+        await service.set_downloads_path("relative/downloads")
+
+
 async def test_auth_persistence_defaults_and_update(db: Database, tmp_path: Path) -> None:
     service = SettingsService(db=db, settings=_settings(tmp_path))
     view = await service.get_auth_persistence()
@@ -149,15 +166,50 @@ async def test_channel_color_rejects_invalid(db: Database, tmp_path: Path) -> No
         await service.set_channel_color(1, "red")
 
 
-async def test_theme_defaults_and_persists(db: Database, tmp_path: Path) -> None:
+async def test_preferred_player_defaults_updates_and_coerces(db: Database, tmp_path: Path) -> None:
+    from corbula.db.repositories import SettingRepo
+    from corbula.services.settings_service import KEY_PREFERRED_PLAYER
+
     service = SettingsService(db=db, settings=_settings(tmp_path))
-    assert await service.get_theme() == "light"
+    assert await service.get_preferred_player() == "builtin"
 
-    assert await service.set_theme("dark") == "dark"
-    assert await service.get_theme() == "dark"
+    assert await service.set_preferred_player("frame") == "frame"
+    assert await service.get_preferred_player() == "frame"
+    assert await service.set_preferred_player("vlc") == "vlc"
+    assert await service.set_preferred_player("mpv") == "mpv"
+    assert await service.get_preferred_player() == "mpv"
+    assert await service.set_preferred_player("iina") == "iina"
+    assert await service.set_preferred_player("builtin") == "builtin"
 
-
-async def test_theme_rejects_invalid(db: Database, tmp_path: Path) -> None:
-    service = SettingsService(db=db, settings=_settings(tmp_path))
     with pytest.raises(ValueError):
-        await service.set_theme("solarized")
+        await service.set_preferred_player("mplayer")
+
+    async with db.session() as session:
+        await SettingRepo(session).set(KEY_PREFERRED_PLAYER, "corrupted")
+    assert await service.get_preferred_player() == "builtin"
+
+
+async def test_auto_mount_defaults_off_persists_and_stays_local(
+    db: Database, tmp_path: Path
+) -> None:
+    from corbula.db.repositories import SettingRepo
+    from corbula.services.settings_service import KEY_AUTO_MOUNT
+
+    sync_notified = 0
+
+    def _on_sync() -> None:
+        nonlocal sync_notified
+        sync_notified += 1
+
+    service = SettingsService(db=db, settings=_settings(tmp_path), on_sync_op=_on_sync)
+    assert await service.get_auto_mount() is False
+
+    assert await service.set_auto_mount(True) is True
+    assert await service.get_auto_mount() is True
+    assert await service.set_auto_mount(False) is False
+    assert await service.get_auto_mount() is False
+    assert sync_notified == 0
+
+    async with db.session() as session:
+        await SettingRepo(session).set(KEY_AUTO_MOUNT, "invalid")
+    assert await service.get_auto_mount() is False

@@ -16,7 +16,12 @@ is reused forever. Two concerns this module owns:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
+import stat
+import time
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -24,21 +29,76 @@ logger = logging.getLogger(__name__)
 
 _SWEEP_EVERY = 64  # run an eviction sweep once per this many new downloads
 _LOW_WATER = 0.9  # evict down to this fraction of the cap once over it
+_TOUCH_MIN_AGE = 3600.0  # throttle LRU mtime bumps to at most once per hour
+_HEADER_SNIFF_BYTES = 12
 
 Downloader = Callable[[Path], Awaitable[Path | None]]
+
+
+def detect_image_media_type(path: Path) -> str:
+    """Sniff image MIME type from leading magic bytes, defaulting to JPEG."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(_HEADER_SNIFF_BYTES)
+    except OSError:
+        return "image/jpeg"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(header) >= _HEADER_SNIFF_BYTES and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
 
 
 class ThumbnailCache:
     """Caches thumbnail files on disk, deduping downloads and bounding size."""
 
-    def __init__(self, root: Path, max_bytes: int, max_concurrent: int = 3) -> None:
+    def __init__(
+        self,
+        root: Path,
+        max_bytes: int,
+        max_concurrent: int = 3,
+        touch_min_age: float = _TOUCH_MIN_AGE,
+    ) -> None:
         self._root = root
         self._max_bytes = max_bytes
         self._max_concurrent = max_concurrent
+        self._touch_min_age = max(0.0, touch_min_age)
         self._inflight: dict[tuple[int, int], asyncio.Future[Path | None]] = {}
         self._sem: asyncio.Semaphore | None = None
         self._writes_since_sweep = 0
         self._sweeping = False
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    def stats(self) -> tuple[int, int]:
+        """Return ``(file_count, total_bytes)`` of cached thumbnails on disk."""
+        files = 0
+        total = 0
+        stack = [self._root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.name.endswith(".jpg") and entry.is_file(
+                                follow_symlinks=False
+                            ):
+                                files += 1
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return files, total
 
     def _semaphore(self) -> asyncio.Semaphore:
         # Created lazily so it binds to the running loop, not import-time.
@@ -59,11 +119,11 @@ class ThumbnailCache:
         not abort the shared download for the others.
         """
         dest = self.path_for(chat_id, message_id)
-        if dest.exists():
-            return dest
         key = (chat_id, message_id)
         task = self._inflight.get(key)
         if task is None:
+            if self._hit_and_touch(dest):
+                return dest
             task = asyncio.ensure_future(self._download(dest, download))
             self._inflight[key] = task
 
@@ -73,12 +133,43 @@ class ThumbnailCache:
             task.add_done_callback(_discard)
         return await asyncio.shield(task)
 
+    def _hit_and_touch(self, path: Path) -> bool:
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if self._max_bytes > 0 and time.time() - st.st_mtime >= self._touch_min_age:
+            with contextlib.suppress(OSError):
+                os.utime(path, None)
+        return True
+
     async def _download(self, dest: Path, download: Downloader) -> Path | None:
-        async with self._semaphore():
-            result = await download(dest)
-        if result is not None:
-            await self._maybe_sweep()
-        return result
+        tmp = dest.with_name(f"{dest.name}.tmp.{uuid.uuid4().hex}")
+        result: Path | None = None
+        try:
+            async with self._semaphore():
+                if dest.exists():
+                    return dest
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                result = await download(tmp)
+                if result is None:
+                    return None
+                written = Path(result)
+                if not written.exists():
+                    return None
+                os.replace(written, dest)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            if result is not None:
+                written = Path(result)
+                if written not in {dest, tmp}:
+                    with contextlib.suppress(OSError):
+                        written.unlink(missing_ok=True)
+        await self._maybe_sweep()
+        return dest
 
     async def startup_sweep(self) -> None:
         """Evict on launch so a cache grown past the cap is trimmed at once."""
@@ -109,7 +200,7 @@ class ThumbnailCache:
         if total <= self._max_bytes:
             return
         target = int(self._max_bytes * _LOW_WATER)
-        entries.sort()  # oldest first
+        entries.sort()  # least-recently-used first
         for _mtime, size, path in entries:
             if total <= target:
                 break

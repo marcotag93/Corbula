@@ -1,5 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Shared PyInstaller spec: Corbula.exe (Windows), Corbula.app (macOS), onedir (Linux).
+"""Shared PyInstaller spec: Windows (onefile portable / onedir setup), macOS .app, Linux onedir.
+
+Set ``CORBULA_WIN_BUNDLE=onedir`` on Windows to produce ``dist/Corbula/`` for
+the Inno Setup installer; defaults to ``onefile`` (portable ``dist/Corbula.exe``).
 
 The runtime behaviour of the bundled app must match a source run exactly:
 ``cryptg`` (dynamic Telethon import — streaming speed), the dynamic uvicorn /
@@ -34,6 +37,11 @@ hiddenimports += collect_submodules("keyring.backends")
 hiddenimports += collect_submodules("pystray")
 
 pkg_datas, pkg_binaries, pkg_hidden = collect_all("webview")
+datas += pkg_datas
+binaries += pkg_binaries
+hiddenimports += pkg_hidden
+
+pkg_datas, pkg_binaries, pkg_hidden = collect_all("cryptography")
 datas += pkg_datas
 binaries += pkg_binaries
 hiddenimports += pkg_hidden
@@ -95,16 +103,31 @@ if not IS_WINDOWS and not IS_MACOS:
 pyz = PYZ(a.pure)
 
 if IS_WINDOWS:
-    exe = EXE(
-        pyz,
-        a.scripts,
-        a.binaries,
-        a.datas,
-        name=APP_NAME,
-        console=False,
-        icon=str(_ico) if _ico.exists() else None,
-        upx=False,
-    )
+    win_bundle = os.environ.get("CORBULA_WIN_BUNDLE", "onefile").strip().lower()
+    if win_bundle not in {"onefile", "onedir"}:
+        raise ValueError("CORBULA_WIN_BUNDLE must be 'onefile' or 'onedir'")
+    if win_bundle == "onefile":
+        exe = EXE(
+            pyz,
+            a.scripts,
+            a.binaries,
+            a.datas,
+            name=APP_NAME,
+            console=False,
+            icon=str(_ico) if _ico.exists() else None,
+            upx=False,
+        )
+    else:
+        exe = EXE(
+            pyz,
+            a.scripts,
+            exclude_binaries=True,
+            name=APP_NAME,
+            console=False,
+            icon=str(_ico) if _ico.exists() else None,
+            upx=False,
+        )
+        coll = COLLECT(exe, a.binaries, a.datas, name=APP_NAME, upx=False)
 else:
     exe = EXE(
         pyz,

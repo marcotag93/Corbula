@@ -1,12 +1,28 @@
 import { api } from "/scripts/api.js";
 import { CorbulaGraph } from "/scripts/graph.js";
-import { $, state, COLOR_SWATCHES } from "/scripts/core.js";
-import { lockApp, maybeWarnStorage, updateLockControls } from "/scripts/security.js";
-import { loadFolders, loadDialogs } from "/scripts/sidebar.js";
-import { renderPathbar, closeAllPopovers } from "/scripts/navigation.js";
-import { renderView } from "/scripts/content.js";
+import { $, state, toast, COLOR_SWATCHES } from "/scripts/core.js";
+import {
+  lockApp, maybeWarnStorage, updateLockControls, closeSecurityModal,
+} from "/scripts/security.js";
+import {
+  loadFolders, loadDialogs, loadTagsAndSmartViews, resetSidebarAccountState,
+} from "/scripts/sidebar.js";
+import {
+  renderPathbar, closeAllPopovers, closeAboutModal, cancelSearchTimer, resetSearchAndFilters,
+} from "/scripts/navigation.js";
+import { closeModal } from "/scripts/modal.js";
+import { closeHealthModal } from "/scripts/health.js";
+import { loadAutoMount, maybeAutoMount, resetAutoMountSession } from "/scripts/mount.js";
+import { closeViewer, loadPreferredPlayer } from "/scripts/viewer.js";
+import {
+  renderView, nextRenderSeq, renderBrokenBanner, resetContentSession, syncDetailsHeader,
+  updateToolbar,
+} from "/scripts/content.js";
 import { clearHistory } from "/scripts/history.js";
-import { initSync, maybeWarnSyncSegments } from "/scripts/sync.js";
+import { initSync, resetSyncState } from "/scripts/sync.js";
+import { refreshTransfers, resetTransfers } from "/scripts/transfers.js";
+import { applyInspectorLayout, clearInspector } from "/scripts/inspector.js";
+import { checkForUpdates, resetUpdateUi } from "/scripts/updates.js";
 
 export function showShell(name) {
   $("#auth-shell").hidden = name !== "auth";
@@ -55,7 +71,7 @@ function decorativeGraphData() {
 }
 
 /* -------- Auth -------- */
-export async function refreshAuth() {
+export async function refreshAuth({ deferAutoMount = false } = {}) {
   let st;
   try {
     st = await api.auth.status();
@@ -82,25 +98,43 @@ export async function refreshAuth() {
       // Gate a signed-in session behind the passcode until it is unlocked.
       if (state.passcodeSet && !state.unlocked) {
         lockApp();
-        return;
+        return false;
       }
       showShell("app");
-      await Promise.all([loadFolders(), loadDialogs(true)]);
+      renderPathbar();
+      updateToolbar();
+      applyInspectorLayout();
+      const results = await Promise.allSettled([
+        loadFolders(undefined, { refreshHome: false }),
+        loadDialogs(true),
+        loadPreferredPlayer(),
+        loadAutoMount(),
+        loadTagsAndSmartViews(),
+      ]);
+      if (state.locked) return false;
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed) {
+        const msg = failed.reason?.message || String(failed.reason || "Connection error");
+        toast(`Unable to refresh Telegram data: ${msg}`);
+      }
       renderPathbar();
       renderView();
       maybeWarnStorage();
-      void initSync(); // pull + merge the structure from other machines
-      void maybeWarnSyncSegments(); // nudge to prune the WAL when it grows large
-      break;
+      void refreshTransfers({ silent: true });
+      void initSync(); // pull, flush pending ops, and check segment warning if needed
+      void checkForUpdates({ manual: false, force: false });
+      if (!deferAutoMount) void maybeAutoMount({ reason: "startup" });
+      return true;
     case "awaiting_code":
       showAuthStep("code");
-      break;
+      return false;
     case "awaiting_password":
       showAuthStep("password");
-      break;
+      return false;
     default:
       showShell("auth");
       showAuthStep("credentials");
+      return false;
   }
 }
 
@@ -157,17 +191,93 @@ function bindAuthForm(selector, handler) {
 }
 
 export async function onLogout() {
+  resetSyncState();
+  resetTransfers();
+  resetSidebarAccountState();
+  cancelSearchTimer();
+  resetContentSession();
+  nextRenderSeq();
+  closeViewer();
+  closeAllPopovers();
+  closeModal();
+  closeSecurityModal();
+  closeAboutModal();
+  closeHealthModal();
+  resetUpdateUi({ clearStatus: true });
+  clearInspector();
+  resetAutoMountSession();
   await api.auth.logout();
-  // Logout clears the local passcode server-side; mirror that in memory so no
-  // stale auto-lock fires and the next launch goes straight to the login page.
+  if (state.graph) {
+    state.graph.destroy();
+    state.graph = null;
+  }
+  // Logout clears the local passcode and caches server-side; mirror that in
+  // memory so no previous account state survives across sign-out.
+  state.view = { kind: "place", id: "home", title: "Home" };
+  state.history = [];
+  state.forward = [];
+  state.selection.clear();
+  state.selectedFolders.clear();
+  state.selectionAnchor = null;
+  state.selectedLocalFile = null;
+  state.sidebarSelectedFolders.clear();
+  state.sidebarSelectionAnchor = null;
+  state.clipboard = null;
+  state.detailsHasExtra = false;
+  state.smartViews = [];
+  state.tags = [];
+  state.tagsByItem = new Map();
+  resetSearchAndFilters();
+  state.source = "";
+  state.items = [];
+  state.itemsSig = "";
+  state.searchFolders = new Map();
+  state.pendingReveal = null;
+  state.missingItems = [];
+  state.missingSig = "";
+  state.shownCount = 0;
+  state.shownFolders = 0;
+  state.shownBytes = 0;
+  state.feed = null;
+  state.folders = [];
+  state.foldersSig = "";
+  state.dialogs = [];
+  state.savedMessages = null;
+  state.hiddenChannels = new Set();
+  state.channelOrder = [];
+  state.channelColors = new Map();
+  state.showHidden = false;
   state.passcodeSet = false;
   state.locked = false;
   state.unlocked = false;
   state.lockTimeoutMinutes = 0;
+  state.storageLimit = null;
+  state.storageUsage = null;
   state.storageWarned = false;
-  state.clipboard = null;
+  state.afterUnlock = null;
+  state.remountOnUnlock = false;
+  state.syncEnabled = false;
+  state.syncStatus = null;
+  state.autoMount = false;
+  state.preferredPlayer = "builtin";
+  state.externalPlayers = { vlc: false, frame: false, mpv: false, iina: false };
+  if (state.mount) {
+    state.mount = { ...state.mount, mounted: false, mountpoint: null };
+  }
+  $("#folders")?.replaceChildren();
+  $("#smart-views")?.replaceChildren();
+  const sbTags = $("#sidebar-tags");
+  if (sbTags) {
+    sbTags.hidden = true;
+    sbTags.replaceChildren();
+  }
+  const svEmpty = $("#smart-views-empty");
+  if (svEmpty) svEmpty.hidden = true;
+  $("#dialogs")?.replaceChildren();
+  $("#view")?.replaceChildren();
+  syncDetailsHeader({ visible: false });
+  renderBrokenBanner();
   clearHistory();
   updateLockControls();
-  closeAllPopovers();
   await refreshAuth();
 }

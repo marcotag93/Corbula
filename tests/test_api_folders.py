@@ -16,6 +16,7 @@ from sqlalchemy.pool import StaticPool
 from corbula.api.dependencies import (
     get_browse_service,
     get_folder_service,
+    get_reader,
     get_sync_service,
     get_upload_service,
 )
@@ -24,6 +25,7 @@ from corbula.db.models import Base
 from corbula.db.session import Database
 from corbula.services.browse_service import BrowseService
 from corbula.services.folder_service import FolderService
+from corbula.services.picker_tokens import issue_upload_token
 from corbula.services.storage_service import StorageUsageView
 from corbula.services.sync_service import SyncService
 from corbula.services.upload_service import UploadService
@@ -55,6 +57,9 @@ class _FakeStorage:
         self._used = used
         self._limit = limit
 
+    def invalidate(self) -> None:
+        return None
+
     async def usage(self) -> StorageUsageView:
         free = None if self._limit <= 0 else max(self._limit - self._used, 0)
         return StorageUsageView(
@@ -69,11 +74,21 @@ class _FakeStorage:
 class _FakeReader:
     """Resolves a fixed set of (chat, msg) refs to media metadata, no Telegram."""
 
-    def __init__(self, msgs: dict[tuple[int, int], MessageInfo]) -> None:
-        self._msgs = msgs
+    def __init__(
+        self,
+        msgs: dict[tuple[int, int], MessageInfo] | None = None,
+        allowed_chats: set[int] | None = None,
+    ) -> None:
+        self._msgs = msgs or {}
+        self._allowed_chats = allowed_chats
 
     async def resolve_message(self, chat_id: int, message_id: int) -> MessageInfo | None:
         return self._msgs.get((chat_id, message_id))
+
+    async def is_allowed_chat(self, chat_id: int) -> bool:
+        if self._allowed_chats is None:
+            return True
+        return chat_id in self._allowed_chats
 
 
 def _msg(chat_id: int, message_id: int, name: str, mime: str) -> MessageInfo:
@@ -107,6 +122,7 @@ def _make_client(
     monkeypatch: pytest.MonkeyPatch,
     storage: _FakeStorage,
     msgs: dict[tuple[int, int], MessageInfo] | None = None,
+    allowed_chats: set[int] | None = None,
 ) -> Iterator[TestClient]:
     monkeypatch.setenv("CORBULA_DATA_DIR", str(tmp_path))
     from corbula import config as cfg
@@ -128,17 +144,20 @@ def _make_client(
     finally:
         loop.close()
 
+    reader = _FakeReader(msgs, allowed_chats=allowed_chats)
     app.dependency_overrides[get_folder_service] = lambda: FolderService(db=db)
     app.dependency_overrides[get_sync_service] = lambda: SyncService(db=db)
+    app.dependency_overrides[get_reader] = lambda: reader
     if msgs is not None:
         app.dependency_overrides[get_browse_service] = lambda: BrowseService(
-            reader=_FakeReader(msgs),  # type: ignore[arg-type]
+            reader=reader,  # type: ignore[arg-type]
             folders=FolderService(db=db),
         )
     app.dependency_overrides[get_upload_service] = lambda: UploadService(
         writer=_FakeWriter(),  # type: ignore[arg-type]
         folders=FolderService(db=db),
         storage=storage,  # type: ignore[arg-type]
+        reader=reader,  # type: ignore[arg-type]
     )
 
     with TestClient(app) as c:
@@ -374,34 +393,65 @@ def test_set_upload_channel_and_upload(client: TestClient) -> None:
     assert body["item"]["message_id"] == 5001
 
 
-def test_upload_path_sends_local_file(client: TestClient, tmp_path: Path) -> None:
+def test_upload_path_redeems_single_use_token(client: TestClient, tmp_path: Path) -> None:
     folder = client.post("/api/v1/folders", json={"name": "FromPath"}).json()
     client.put(f"/api/v1/folders/{folder['id']}/upload-channel", json={"chat_id": 321})
 
     src = tmp_path / "clip.mkv"
     src.write_bytes(b"payload")
+    token = issue_upload_token(src)
     r = client.post(
         f"/api/v1/folders/{folder['id']}/upload-path",
-        json={"path": str(src)},
+        json={"token": token},
     )
     assert r.status_code == 201
     body = r.json()
     assert body["chat_id"] == 321
     assert body["message_id"] == 5001
 
+    # Reusing a consumed token or passing a raw path is rejected.
+    reused = client.post(f"/api/v1/folders/{folder['id']}/upload-path", json={"token": token})
+    assert reused.status_code == 403
+    assert (
+        client.post(
+            f"/api/v1/folders/{folder['id']}/upload-path", json={"token": "bogus-token"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/api/v1/folders/{folder['id']}/upload-path", json={"path": str(src)}
+        ).status_code
+        == 422
+    )
+
+    missing_token = issue_upload_token(tmp_path / "missing.bin")
     r = client.post(
         f"/api/v1/folders/{folder['id']}/upload-path",
-        json={"path": str(tmp_path / "missing.bin")},
+        json={"token": missing_token},
     )
     assert r.status_code == 404
 
     empty = tmp_path / "empty.bin"
     empty.touch()
+    empty_token = issue_upload_token(empty)
     r = client.post(
         f"/api/v1/folders/{folder['id']}/upload-path",
-        json={"path": str(empty)},
+        json={"token": empty_token},
     )
     assert r.status_code == 400
+
+
+def test_disallowed_upload_channel_returns_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for c in _make_client(tmp_path, monkeypatch, _FakeStorage(), allowed_chats={100}):
+        folder = c.post("/api/v1/folders", json={"name": "Scoped"}).json()
+        url = f"/api/v1/folders/{folder['id']}/upload-channel"
+        assert c.put(url, json={"chat_id": 999}).status_code == 403
+        assert c.put(url, json={"chat_id": 100}).status_code == 204
+        # Clearing back to None (inherit) is always permitted.
+        assert c.put(url, json={"chat_id": None}).status_code == 204
 
 
 def test_upload_progress_endpoint(client: TestClient) -> None:
@@ -460,3 +510,255 @@ def test_library_search_across_folders(tmp_path: Path, monkeypatch: pytest.Monke
         # Empty query returns the whole library.
         all_hits = c.get("/api/v1/folders/search").json()["items"]
         assert {i["message"]["message_id"] for i in all_hits} == {1, 2}
+
+
+def test_library_search_facets_filter_before_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    msgs = {
+        (10, 1): MessageInfo(
+            chat_id=10,
+            message_id=1,
+            date_iso="2026-01-01",
+            text=None,
+            file_name="old_movie.mkv",
+            mime_type="video/x-matroska",
+            size=600 * 1024 * 1024,
+            has_thumb=False,
+            is_pinned=False,
+        ),
+        (10, 2): MessageInfo(
+            chat_id=10,
+            message_id=2,
+            date_iso="2026-01-02",
+            text=None,
+            file_name="small_clip.mp4",
+            mime_type="video/mp4",
+            size=10 * 1024 * 1024,
+            has_thumb=False,
+            is_pinned=False,
+        ),
+        (10, 3): MessageInfo(
+            chat_id=10,
+            message_id=3,
+            date_iso="2026-01-03",
+            text=None,
+            file_name="newest_photo.jpg",
+            mime_type="image/jpeg",
+            size=5 * 1024 * 1024,
+            has_thumb=False,
+            is_pinned=False,
+        ),
+    }
+    for c in _make_client(tmp_path, monkeypatch, _FakeStorage(), msgs=msgs):
+        a = c.post("/api/v1/folders", json={"name": "Cinema"}).json()
+        b = c.post("/api/v1/folders", json={"name": "Favs"}).json()
+        for mid in (1, 2, 3):
+            c.post(f"/api/v1/folders/{a['id']}/items", json={"chat_id": 10, "message_id": mid})
+        c.post(f"/api/v1/folders/{b['id']}/items", json={"chat_id": 10, "message_id": 1})
+
+        # Empty q + kind + min_size + tight limit=1 must filter BEFORE truncating.
+        r = c.get(
+            "/api/v1/folders/search",
+            params={"kind": "video", "min_size": 500 * 1024 * 1024, "limit": 1},
+        )
+        assert r.status_code == 200
+        hits = r.json()["items"]
+        assert len(hits) == 1
+        assert hits[0]["message"]["message_id"] == 1
+        assert sorted(hits[0]["folder_ids"]) == sorted([a["id"], b["id"]])
+
+
+def test_broken_links_cleanup_and_relink_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    msgs = {(10, 1): _msg(10, 1, "alive.mp4", "video/mp4")}
+    for c in _make_client(tmp_path, monkeypatch, _FakeStorage(), msgs=msgs):
+        folder = c.post("/api/v1/folders", json={"name": "Watchlist"}).json()
+        fid = folder["id"]
+        c.post(f"/api/v1/folders/{fid}/items", json={"chat_id": 10, "message_id": 1})
+        c.post(f"/api/v1/folders/{fid}/items", json={"chat_id": 10, "message_id": 999})
+
+        before = c.get(f"/api/v1/folders/{fid}").json()
+        assert [m["message_id"] for m in before["items"]] == [1]
+        assert [(m["chat_id"], m["message_id"]) for m in before["missing"]] == [(10, 999)]
+
+        assert c.delete(f"/api/v1/folders/{fid}/messages/10/999").status_code == 204
+        after = c.get(f"/api/v1/folders/{fid}").json()
+        assert after["missing"] == []
+
+        # Undo re-links the broken bookmark cleanly.
+        relinked = c.post(f"/api/v1/folders/{fid}/items", json={"chat_id": 10, "message_id": 999})
+        assert relinked.status_code == 201
+        restored = c.get(f"/api/v1/folders/{fid}").json()
+        assert [(m["chat_id"], m["message_id"]) for m in restored["missing"]] == [(10, 999)]
+
+
+def test_folder_stats_and_refresh_query_param(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    msgs = {
+        (10, 1): MessageInfo(
+            chat_id=10,
+            message_id=1,
+            date_iso="2026-01-01",
+            text=None,
+            file_name="a.mp4",
+            mime_type="video/mp4",
+            size=400,
+            has_thumb=False,
+            is_pinned=False,
+        ),
+        (10, 2): MessageInfo(
+            chat_id=10,
+            message_id=2,
+            date_iso="2026-01-01",
+            text=None,
+            file_name="b.mp4",
+            mime_type="video/mp4",
+            size=600,
+            has_thumb=False,
+            is_pinned=False,
+        ),
+    }
+    for c in _make_client(tmp_path, monkeypatch, _FakeStorage(), msgs=msgs):
+        a = c.post("/api/v1/folders", json={"name": "A"}).json()
+        b = c.post("/api/v1/folders", json={"name": "Empty"}).json()
+        c.post(f"/api/v1/folders/{a['id']}/items", json={"chat_id": 10, "message_id": 1})
+        c.post(f"/api/v1/folders/{a['id']}/items", json={"chat_id": 10, "message_id": 2})
+        c.post(f"/api/v1/folders/{a['id']}/items", json={"chat_id": 10, "message_id": 999})
+
+        r = c.get("/api/v1/folders/stats")
+        assert r.status_code == 200
+        by_id = {entry["folder_id"]: entry for entry in r.json()["folders"]}
+        assert by_id[a["id"]] == {"folder_id": a["id"], "count": 2, "bytes": 1000}
+        assert by_id[b["id"]] == {"folder_id": b["id"], "count": 0, "bytes": 0}
+
+        refreshed = c.get(f"/api/v1/folders/{a['id']}?refresh=true")
+        assert refreshed.status_code == 200
+        assert len(refreshed.json()["items"]) == 2
+        assert len(refreshed.json()["missing"]) == 1
+
+
+def test_folder_validation_404_vs_409_and_malformed_import_restore(client: TestClient) -> None:
+    # Missing parent on create -> 404 (not 500).
+    assert (
+        client.post("/api/v1/folders", json={"name": "Bad", "parent_id": 9999}).status_code == 404
+    )
+
+    # Missing folder on link -> 404 (distinct from duplicate -> 409).
+    assert (
+        client.post("/api/v1/folders/9999/items", json={"chat_id": 1, "message_id": 2}).status_code
+        == 404
+    )
+
+    # DELETE /{folder_id}/items/{item_id} verifies folder_id ownership.
+    a = client.post("/api/v1/folders", json={"name": "A"}).json()
+    b = client.post("/api/v1/folders", json={"name": "B"}).json()
+    item = client.post(
+        f"/api/v1/folders/{a['id']}/items", json={"chat_id": 1, "message_id": 2}
+    ).json()
+    assert client.delete(f"/api/v1/folders/{b['id']}/items/{item['id']}").status_code == 404
+    assert client.delete(f"/api/v1/folders/{a['id']}/items/{item['id']}").status_code == 204
+
+    # Cyclic import/restore -> 400; invalid color/name in SnapshotFolderOut -> 422.
+    cyclic = {
+        "folders": [
+            {"id": 1, "parent_id": 2, "name": "A"},
+            {"id": 2, "parent_id": 1, "name": "B"},
+        ],
+        "items": [],
+    }
+    assert client.post("/api/v1/folders/import", json=cyclic).status_code == 400
+    assert client.post("/api/v1/folders/restore", json={"root_id": 1, **cyclic}).status_code == 400
+
+    bad_color = {
+        "folders": [{"id": 1, "parent_id": None, "name": "A", "color": "not-hex"}],
+        "items": [],
+    }
+    assert client.post("/api/v1/folders/import", json=bad_color).status_code == 422
+    bad_name = {"folders": [{"id": 1, "parent_id": None, "name": ""}], "items": []}
+    assert client.post("/api/v1/folders/import", json=bad_name).status_code == 422
+
+
+def test_bulk_link_move_and_unlink_atomic_and_chunked(client: TestClient) -> None:
+    src = client.post("/api/v1/folders", json={"name": "Source"}).json()
+    dst = client.post("/api/v1/folders", json={"name": "Target"}).json()
+    refs = [{"chat_id": 10, "message_id": i} for i in range(1, 520)]
+
+    # Bulk link handles > 500 items cleanly and deduplicates inputs.
+    rev_before = client.get("/api/v1/folders/revision").json()["revision"]
+    r_link = client.post(
+        "/api/v1/folders/items/bulk-link",
+        json={"folder_id": src["id"], "items": [*refs, refs[0]]},
+    )
+    assert r_link.status_code == 200
+    assert r_link.json()["count"] == 519
+    assert client.get("/api/v1/folders/revision").json()["revision"] == rev_before + 1
+
+    # Pre-link one item into dst so bulk-move returns exact deltas without failing.
+    client.post(f"/api/v1/folders/{dst['id']}/items", json={"chat_id": 10, "message_id": 1})
+    r_move = client.post(
+        "/api/v1/folders/items/bulk-move",
+        json={
+            "source_folder_id": src["id"],
+            "target_folder_id": dst["id"],
+            "items": [
+                {"chat_id": 10, "message_id": 1},
+                {"chat_id": 10, "message_id": 2},
+                {"chat_id": 10, "message_id": 9999},
+            ],
+        },
+    )
+    assert r_move.status_code == 200
+    body = r_move.json()
+    assert body["linked"] == [{"chat_id": 10, "message_id": 2}]
+    assert body["unlinked"] == [
+        {"chat_id": 10, "message_id": 1},
+        {"chat_id": 10, "message_id": 2},
+    ]
+
+    # Same-folder move is a no-op; missing folders return 404.
+    r_same = client.post(
+        "/api/v1/folders/items/bulk-move",
+        json={
+            "source_folder_id": dst["id"],
+            "target_folder_id": dst["id"],
+            "items": [{"chat_id": 10, "message_id": 1}],
+        },
+    )
+    assert r_same.status_code == 200
+    assert r_same.json()["linked"] == [] and r_same.json()["unlinked"] == []
+    assert (
+        client.post(
+            "/api/v1/folders/items/bulk-link",
+            json={"folder_id": 9999, "items": [{"chat_id": 10, "message_id": 1}]},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/v1/folders/items/bulk-move",
+            json={
+                "source_folder_id": src["id"],
+                "target_folder_id": 9999,
+                "items": [{"chat_id": 10, "message_id": 3}],
+            },
+        ).status_code
+        == 404
+    )
+
+    # Bulk unlink removes all remaining items from src in one call.
+    r_unlink = client.post(
+        "/api/v1/folders/items/bulk-unlink",
+        json={"folder_id": src["id"], "items": refs},
+    )
+    assert r_unlink.status_code == 200
+    assert r_unlink.json()["count"] == 517
+    assert (
+        client.post(
+            "/api/v1/folders/items/bulk-unlink",
+            json={"folder_id": 9999, "items": [{"chat_id": 10, "message_id": 1}]},
+        ).status_code
+        == 404
+    )

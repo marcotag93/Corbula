@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from ..services.settings_service import MAX_STORAGE_LIMIT_BYTES
+
+PreferredPlayerLiteral = Literal["builtin", "vlc", "frame", "mpv", "iina"]
+ExternalPlayerLiteral = Literal["vlc", "frame", "mpv", "iina"]
 
 
 class AppInfoOut(BaseModel):
@@ -91,6 +96,16 @@ class FolderRevisionOut(BaseModel):
     revision: int
 
 
+class FolderStatOut(BaseModel):
+    folder_id: int
+    count: int
+    bytes: int
+
+
+class FolderStatsOut(BaseModel):
+    folders: list[FolderStatOut]
+
+
 class SyncStatusOut(BaseModel):
     enabled: bool
     device_id: str
@@ -101,6 +116,38 @@ class SyncStatusOut(BaseModel):
     last_synced_at: str | None = None
     chat_id: int | None = None  # None = Saved Messages
     warn_threshold: int = 0
+    encrypted: bool = False
+    has_passphrase: bool = False
+    last_error: str | None = None
+    syncing: bool = False
+    auto_gc_supported: bool = False
+    auto_gc_enabled: bool = True
+    managed_chat_id: int | None = None
+
+
+class SyncEncryptionIn(BaseModel):
+    passphrase: str = Field(min_length=8, max_length=256)
+    push_snapshot: bool = True
+
+
+class SyncEpochResetOut(BaseModel):
+    ok: bool
+    epoch: int = 0
+    detail: str | None = None
+
+
+class SyncPruneSegmentOut(BaseModel):
+    message_id: int
+    file_name: str
+
+
+class SyncPrunePlanOut(BaseModel):
+    chat_id: int | None = None  # None = Saved Messages
+    checkpoint: SyncPruneSegmentOut
+    prunable: list[SyncPruneSegmentOut]
+    total_segments: int
+    prunable_count: int
+    encrypted: bool
 
 
 class SyncSettingsIn(BaseModel):
@@ -108,6 +155,15 @@ class SyncSettingsIn(BaseModel):
     device_name: str | None = Field(default=None, max_length=64)
     chat_id: int | None = None  # 0 / null = Saved Messages
     warn_threshold: int | None = Field(default=None, ge=0)
+    auto_gc: bool | None = None
+    auto_create_channel: bool = False
+
+
+class SyncAutoChannelOut(BaseModel):
+    chat_id: int
+    title: str
+    created: bool
+    hidden: bool
 
 
 class SyncPullOut(BaseModel):
@@ -115,6 +171,7 @@ class SyncPullOut(BaseModel):
     applied: int = 0
     segments: int = 0
     epoch: int = 0
+    changed: bool = False
     detail: str | None = None
 
 
@@ -146,11 +203,11 @@ class FolderClearOut(BaseModel):
 class SnapshotFolderOut(BaseModel):
     id: int
     parent_id: int | None
-    name: str
-    icon: str | None = None
+    name: str = Field(min_length=1, max_length=255)
+    icon: str | None = Field(default=None, max_length=64)
     sort_order: int = 0
     upload_chat_id: int | None = None
-    color: str | None = None
+    color: str | None = Field(default=None, pattern="^#[0-9a-fA-F]{6}$")
 
 
 class FolderSnapshotOut(BaseModel):
@@ -189,6 +246,35 @@ class FolderItemIn(BaseModel):
     message_id: int
 
 
+class BulkItemRefIn(BaseModel):
+    chat_id: int
+    message_id: int
+
+
+class BulkFolderItemsIn(BaseModel):
+    folder_id: int
+    items: list[BulkItemRefIn] = Field(min_length=1, max_length=2000)
+
+
+class BulkMoveItemsIn(BaseModel):
+    source_folder_id: int
+    target_folder_id: int
+    items: list[BulkItemRefIn] = Field(min_length=1, max_length=2000)
+
+
+class BulkFolderItemsOut(BaseModel):
+    folder_id: int
+    affected: list[BulkItemRefIn]
+    count: int
+
+
+class BulkMoveItemsOut(BaseModel):
+    source_folder_id: int
+    target_folder_id: int
+    linked: list[BulkItemRefIn]
+    unlinked: list[BulkItemRefIn]
+
+
 class FolderItemOut(BaseModel):
     id: int
     folder_id: int
@@ -205,6 +291,7 @@ class FolderListingOut(BaseModel):
 class LibrarySearchHitOut(BaseModel):
     message: MessageOut
     folder_ids: list[int]
+    tags: list[str] = []
 
 
 class LibrarySearchOut(BaseModel):
@@ -223,7 +310,7 @@ class UploadProgressOut(BaseModel):
 
 
 class UploadPathIn(BaseModel):
-    path: str
+    token: str = Field(min_length=1, max_length=128)
 
 
 class LocalFileOut(BaseModel):
@@ -251,6 +338,17 @@ class MediaTracksOut(BaseModel):
     duration: float | None = None
 
 
+class ExternalPlayerIn(BaseModel):
+    player: ExternalPlayerLiteral
+
+
+class ExternalPlayersOut(BaseModel):
+    vlc: bool
+    frame: bool
+    mpv: bool = False
+    iina: bool = False
+
+
 class DownloadIn(BaseModel):
     chat_id: int
     message_id: int
@@ -266,6 +364,32 @@ class DownloadOut(BaseModel):
     received: int
     total: int
     error: str | None = None
+
+
+class TransferOut(BaseModel):
+    id: str
+    direction: Literal["download", "upload"]
+    source: Literal["gui", "mount"]
+    name: str
+    status: str
+    transferred: int
+    total: int
+    speed_bps: int = 0
+    error: str | None = None
+    dest_path: str | None = None
+    folder_id: int | None = None
+    chat_id: int | None = None
+    message_id: int | None = None
+
+
+class TransferListOut(BaseModel):
+    items: list[TransferOut]
+    active_count: int
+    mount_uploads_active: int
+
+
+class TransferClearOut(BaseModel):
+    removed: int
 
 
 class DownloadsPathIn(BaseModel):
@@ -303,6 +427,84 @@ class StorageUsageOut(BaseModel):
     over: bool
 
 
+class PreferredPlayerIn(BaseModel):
+    player: PreferredPlayerLiteral
+
+
+class PreferredPlayerOut(BaseModel):
+    player: PreferredPlayerLiteral
+    available: ExternalPlayersOut
+
+
+class AutoMountIn(BaseModel):
+    enabled: bool
+
+
+class AutoMountOut(BaseModel):
+    enabled: bool
+
+
+class FfmpegHealthOut(BaseModel):
+    available: bool
+    ffmpeg_available: bool
+    ffprobe_available: bool
+    version: str | None = None
+
+
+class PlayersHealthOut(BaseModel):
+    preferred: PreferredPlayerLiteral
+    available: ExternalPlayersOut
+    detected: list[str]
+
+
+class MountHealthOut(BaseModel):
+    available: bool
+    backend: str
+    mounted: bool
+    mountpoint: str | None = None
+    default_mountpoint: str
+    auto_mount: bool
+    hint: str | None = None
+
+
+class FloodGateHealthOut(BaseModel):
+    active: bool
+    wait_seconds: float
+
+
+class ThumbnailCacheHealthOut(BaseModel):
+    files: int
+    bytes: int
+    max_bytes: int
+
+
+class LogHealthOut(BaseModel):
+    path: str
+    exists: bool
+    bytes: int
+    total_bytes: int
+    files: int
+    level: str
+
+
+class DatabaseHealthOut(BaseModel):
+    bytes: int
+
+
+class SystemHealthOut(BaseModel):
+    version: str
+    python_version: str
+    platform: str
+    cryptg_available: bool
+    ffmpeg: FfmpegHealthOut
+    players: PlayersHealthOut
+    mount: MountHealthOut
+    flood_gate: FloodGateHealthOut
+    thumbnail_cache: ThumbnailCacheHealthOut
+    logs: LogHealthOut
+    database: DatabaseHealthOut
+
+
 class HiddenChannelIn(BaseModel):
     chat_id: int
 
@@ -326,14 +528,6 @@ class ChannelColorIn(BaseModel):
 
 class ChannelColorsOut(BaseModel):
     colors: dict[str, str]
-
-
-class ThemeIn(BaseModel):
-    theme: str = Field(pattern="^(light|dark)$")
-
-
-class ThemeOut(BaseModel):
-    theme: str
 
 
 class MountIn(BaseModel):
@@ -375,3 +569,82 @@ class PasscodeDisableIn(BaseModel):
 
 class LockTimeoutIn(BaseModel):
     minutes: int = Field(ge=0, le=1440)
+
+
+class TagCountOut(BaseModel):
+    tag: str
+    count: int
+
+
+class TagsOverviewOut(BaseModel):
+    tags: list[TagCountOut]
+    by_item: dict[str, list[str]]
+
+
+class BulkTagIn(BaseModel):
+    items: list[BulkItemRefIn] = Field(min_length=1, max_length=2000)
+    tags: list[str] = Field(min_length=1, max_length=32)
+
+
+class BulkTagOut(BaseModel):
+    affected: int
+
+
+class SmartViewIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    query: str = Field(default="", max_length=256)
+    kind: Literal["image", "video", "audio", "doc"] | None = None
+    min_size: int | None = Field(default=None, ge=0)
+    max_size: int | None = Field(default=None, ge=0)
+    tags: list[str] = Field(default_factory=list, max_length=32)
+    color: str | None = Field(default=None, pattern="^#[0-9a-fA-F]{6}$")
+
+
+class SmartViewUpdateIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    query: str | None = Field(default=None, max_length=256)
+    kind: Literal["image", "video", "audio", "doc"] | None = None
+    min_size: int | None = Field(default=None, ge=0)
+    max_size: int | None = Field(default=None, ge=0)
+    tags: list[str] | None = Field(default=None, max_length=32)
+    color: str | None = Field(default=None, pattern="^#[0-9a-fA-F]{6}$")
+
+
+class SmartViewOut(BaseModel):
+    id: int
+    name: str
+    query: str
+    kind: str | None = None
+    min_size: int | None = None
+    max_size: int | None = None
+    tags: list[str] = []
+    sort_order: int = 0
+    color: str | None = None
+
+
+class UpdateCheckIn(BaseModel):
+    force: bool = False
+
+
+class UpdateStatusOut(BaseModel):
+    state: str
+    current_version: str
+    install_kind: str
+    can_auto_update: bool
+    can_auto_update_reason: str
+    update_available: bool = False
+    latest_version: str | None = None
+    release_url: str
+    release_notes: str = ""
+    asset_name: str | None = None
+    asset_size: int | None = None
+    has_checksum: bool = False
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    error: str | None = None
+    checked_at_iso: str | None = None
+
+
+class UpdateOpenReleaseOut(BaseModel):
+    opened: bool
+    url: str

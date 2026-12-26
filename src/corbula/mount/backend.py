@@ -14,14 +14,18 @@ from typing import Protocol
 class FilesystemBackend(Protocol):
     """A blocking filesystem host: ``start()`` serves until ``stop()``."""
 
+    @property
+    def is_alive(self) -> bool: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
 
 
 def winfspy_installed() -> bool:
     try:
+        # winfspy resolves the WinFsp DLL at import time and raises RuntimeError/OSError
+        # when the native driver is not installed.
         import winfspy  # noqa: F401, PLC0415 (optional native dep, checked at runtime)
-    except ImportError:
+    except Exception:
         return False
     return True
 

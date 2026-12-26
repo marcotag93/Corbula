@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from corbula.services import sync_clock
 
 
@@ -48,3 +50,43 @@ def test_device_id_breaks_ties() -> None:
     a = sync_clock.format_hlc(1000, 0, "aaa")
     b = sync_clock.format_hlc(1000, 0, "bbb")
     assert a < b
+
+
+def test_tick_counter_overflow_rolls_over_wall_ms() -> None:
+    maxed = sync_clock.format_hlc(1000, 999_999, "devA")
+    nxt = sync_clock.tick(maxed, 1000, "devA")
+    assert sync_clock.is_valid_hlc(nxt)
+    assert nxt > maxed
+    parts = sync_clock.parse_hlc(nxt)
+    assert parts.wall_ms == 1001
+    assert parts.counter == 0
+
+
+def test_merge_clamps_excessive_future_drift() -> None:
+    now_ms = 1_700_000_000_000
+    far_future = sync_clock.format_hlc(now_ms + 365 * 86_400_000, 42, "devB")
+    local = sync_clock.tick(None, now_ms, "devA")
+    merged = sync_clock.merge(local, far_future, now_ms, "devA")
+    parts = sync_clock.parse_hlc(merged)
+    assert parts.wall_ms == now_ms + 300_000
+    assert merged > local
+    # Repeated merges against the same future clock stay strictly monotonic.
+    merged_again = sync_clock.merge(merged, far_future, now_ms, "devA")
+    assert merged_again > merged
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "not-an-hlc",
+        "1000.0.devA",
+        "0000000001000.1000000.devA",
+        "0000000001000.000000." + "a" * 20,
+        "0000000001000.000000.bad space",
+    ],
+)
+def test_parse_hlc_rejects_malformed_stamps(bad: str) -> None:
+    assert not sync_clock.is_valid_hlc(bad)
+    with pytest.raises(ValueError):
+        sync_clock.parse_hlc(bad)

@@ -1,9 +1,72 @@
 import { api } from "/scripts/api.js";
-import { $, CAN_HEVC, toast } from "/scripts/core.js";
+import { $, CAN_HEVC, state, toast } from "/scripts/core.js";
 import { displayName } from "/scripts/content.js";
+import { notifyTransferActivity } from "/scripts/transfers.js";
+
+export const EXTERNAL_PLAYER_ORDER = ["vlc", "frame", "mpv", "iina"];
+
+export const PLAYER_LABELS = {
+  builtin: "Built-in media player",
+  vlc: "VLC",
+  frame: "Frame Player",
+  mpv: "mpv",
+  iina: "IINA",
+};
+
+export function resolveVideoPlayer(preferred, available = {}) {
+  if (EXTERNAL_PLAYER_ORDER.includes(preferred) && available?.[preferred]) {
+    return preferred;
+  }
+  return "builtin";
+}
+
+export function buildPlayerSelectOptions(preferred, available = {}) {
+  const normAvail = Object.fromEntries(
+    EXTERNAL_PLAYER_ORDER.map((id) => [id, !!available?.[id]]),
+  );
+  const effectivePlayer = resolveVideoPlayer(preferred, normAvail);
+  const options = [
+    { value: "builtin", label: PLAYER_LABELS.builtin, disabled: false },
+    ...EXTERNAL_PLAYER_ORDER.map((id) => ({
+      value: id,
+      label: normAvail[id] ? PLAYER_LABELS[id] : `${PLAYER_LABELS[id]} (not installed)`,
+      disabled: !normAvail[id],
+    })),
+  ];
+  let fallbackNotice = "";
+  if (preferred && preferred !== "builtin" && effectivePlayer === "builtin") {
+    const label = PLAYER_LABELS[preferred] || preferred;
+    fallbackNotice = `Saved preference (${label}) is not installed — using ${PLAYER_LABELS.builtin}.`;
+  }
+  return { options, selectedValue: effectivePlayer, effectivePlayer, fallbackNotice };
+}
+
+export async function loadPreferredPlayer() {
+  try {
+    const res = await api.settings.getPreferredPlayer();
+    state.preferredPlayer = res?.player || "builtin";
+    state.externalPlayers = Object.fromEntries(
+      EXTERNAL_PLAYER_ORDER.map((id) => [id, !!res?.available?.[id]]),
+    );
+  } catch {
+    state.preferredPlayer = "builtin";
+    state.externalPlayers = { vlc: false, frame: false, mpv: false, iina: false };
+  }
+}
 
 /* -------- Open / view -------- */
 export function openFile(msg) {
+  if (isVideoFile(msg.mime_type || "", (msg.file_name || "").toLowerCase())) {
+    const target = resolveVideoPlayer(state.preferredPlayer, state.externalPlayers);
+    if (target !== "builtin") {
+      return playInExternalPlayer(msg, target, { fallbackToBuiltin: true });
+    }
+  }
+  if (viewerKind(msg)) return openViewer(msg);
+  return startDownload(msg, { open: true });
+}
+
+export function openBuiltinViewer(msg) {
   if (viewerKind(msg)) return openViewer(msg);
   return startDownload(msg, { open: true });
 }
@@ -39,15 +102,36 @@ function viewerKind(msg) {
   return null;
 }
 
+export function canQuickLook(msg) {
+  return !!(msg && typeof msg === "object") && viewerKind(msg) !== null;
+}
+
+export function effectiveMediaTime(currentTime, seekBase = 0) {
+  const base = Number.isFinite(seekBase) ? seekBase : 0;
+  const cur = Number.isFinite(currentTime) ? currentTime : 0;
+  return Math.max(0, base + cur);
+}
+
 let viewerMsg = null;
 let viewerSubIndex = null; // selected subtitle stream index, or null = off
 let viewerDuration = null; // container duration (s) from /tracks, for seek math
+let viewerSeekBase = 0; // media timestamp (s) where the current transcoded stream starts
 let viewerSubStart = 0; // media-time (s) the loaded cue window starts at
 let viewerSubEnd = 0; // media-time (s) the loaded cue window runs out at
-let viewerSubLoading = false; // a subtitle window fetch is in flight
+let viewerSubSeq = 0; // monotonic generation for subtitle <track> loads
+let viewerSubLoadingSeq = 0; // non-zero while that specific load is in flight
+let pendingReset = Promise.resolve(); // serializes resetStreams() before new streams/VLC
+let openSeq = 0;
 const SUBTITLE_SEEK_MARGIN = 10; // load a bit before now so the active cue shows
 const SUBTITLE_WINDOW = 180; // seconds of cues fetched per request
 const SUBTITLE_REFRESH_AHEAD = 30; // refetch when this close to the window end
+
+function queueResetStreams() {
+  pendingReset = pendingReset
+    .catch(() => {})
+    .then(() => api.resetStreams().catch(() => {}));
+  return pendingReset;
+}
 
 export function bindViewer() {
   $("#viewer").addEventListener("click", (ev) => {
@@ -56,35 +140,104 @@ export function bindViewer() {
   $("#viewer-download").addEventListener("click", () => {
     if (viewerMsg) download(viewerMsg);
   });
-  $("#viewer-hint-vlc").addEventListener("click", () => {
+  $("#viewer-open-vlc")?.addEventListener("click", () => {
     if (viewerMsg) playInVlc(viewerMsg);
+  });
+  $("#viewer-open-frame")?.addEventListener("click", () => {
+    if (viewerMsg) playInFrame(viewerMsg);
+  });
+  $("#viewer-open-mpv")?.addEventListener("click", () => {
+    if (viewerMsg) playInMpv(viewerMsg);
+  });
+  $("#viewer-open-iina")?.addEventListener("click", () => {
+    if (viewerMsg) playInIina(viewerMsg);
+  });
+  $("#viewer-hint-vlc")?.addEventListener("click", () => {
+    if (viewerMsg) playInVlc(viewerMsg);
+  });
+  $("#viewer-hint-frame")?.addEventListener("click", () => {
+    if (viewerMsg) playInFrame(viewerMsg);
+  });
+  $("#viewer-hint-mpv")?.addEventListener("click", () => {
+    if (viewerMsg) playInMpv(viewerMsg);
+  });
+  $("#viewer-hint-iina")?.addEventListener("click", () => {
+    if (viewerMsg) playInIina(viewerMsg);
   });
   $("#viewer-hint-dismiss").addEventListener("click", () => {
     $("#viewer-hint").hidden = true;
   });
 }
 
-// Hand the raw streaming URL to VLC. VLC reads the seek-friendly /media stream
-// natively (no transcode/track collapse), so streaming is more stable than the
-// built-in player for long mkv/avi. Closing the built-in viewer first + awaiting
-// the stream reset frees the Telegram download so the two don't contend.
-export async function playInVlc(msg) {
-  if (!$("#viewer").hidden) closeViewer();
+// Hand the raw streaming URL to an allowlisted external player (VLC or Frame
+// Player). Closing the built-in viewer first + awaiting one serialized stream
+// reset frees the Telegram download without racing.
+export async function playInExternalPlayer(msg, player, { fallbackToBuiltin = false } = {}) {
+  if (!$("#viewer").hidden || viewerMsg) closeViewer({ reset: false });
+  const seq = ++openSeq;
+  const label = PLAYER_LABELS[player] || player;
   try {
-    await api.resetStreams();
-    await api.openInVlc(msg.chat_id, msg.message_id);
+    await queueResetStreams();
+    if (seq !== openSeq || state.locked) return;
+    await api.openInExternalPlayer(msg.chat_id, msg.message_id, player);
   } catch (e) {
-    toast(`VLC: ${e.message}`);
+    const notInstalled = e.status === 503 && /not installed/i.test(e.message || "");
+    if (notInstalled && state.externalPlayers) {
+      state.externalPlayers[player] = false;
+    }
+    if (seq !== openSeq || state.locked) return;
+    if (fallbackToBuiltin && e.status === 503) {
+      toast(`${label}: ${e.message} — opening in Built-in player`);
+      openViewer(msg);
+      return;
+    }
+    toast(`${label}: ${e.message}`);
   }
 }
 
+export function playInVlc(msg) {
+  return playInExternalPlayer(msg, "vlc");
+}
+
+export function playInFrame(msg) {
+  return playInExternalPlayer(msg, "frame");
+}
+
+export function playInMpv(msg) {
+  return playInExternalPlayer(msg, "mpv");
+}
+
+export function playInIina(msg) {
+  return playInExternalPlayer(msg, "iina");
+}
+
+function installedExternalPlayers() {
+  return EXTERNAL_PLAYER_ORDER.filter((id) => !!state.externalPlayers?.[id]);
+}
+
+function updateExternalHintButtons() {
+  const installed = installedExternalPlayers();
+  for (const id of EXTERNAL_PLAYER_ORDER) {
+    const btn = $(`#viewer-hint-${id}`);
+    if (!btn) continue;
+    btn.hidden = installed.length ? !installed.includes(id) : id !== "vlc";
+  }
+}
+
+function externalHintTargetText() {
+  const installed = installedExternalPlayers().map((id) => PLAYER_LABELS[id]);
+  if (!installed.length) return "VLC";
+  if (installed.length === 1) return installed[0];
+  return `${installed.slice(0, -1).join(", ")} or ${installed[installed.length - 1]}`;
+}
+
 // A codec the webview can't decode (e.g. an mp4 carrying HEVC or AC3) fails the
-// native <video>; reveal the VLC fallback instead of a dead end. VLC plays it
-// from the same raw /media stream, so no quality/speed change to the media path.
-function offerVlcFallback() {
+// native <video>; reveal external-player fallback instead of a dead end.
+function offerExternalFallback() {
   const hint = $("#viewer-hint");
+  updateExternalHintButtons();
   $(".viewer-hint-text", hint).textContent =
-    "Can't play this file in-app — Open in VLC instead.";
+    `Can't play this file in-app — open in ${externalHintTargetText()} instead.`;
   hint.hidden = false;
 }
 
@@ -94,6 +247,7 @@ function teardownViewerMedia() {
   const el = $("#viewer-body").querySelector("video, audio");
   if (!el) return;
   try {
+    el.onerror = null;
     el.pause();
     el.removeAttribute("src");
     el.replaceChildren(); // drop <track> children
@@ -104,21 +258,35 @@ function teardownViewerMedia() {
 }
 
 function openViewer(msg) {
+  const hadOpen = !$("#viewer").hidden || !!viewerMsg;
+  const seq = ++openSeq;
   teardownViewerMedia();
+  if (hadOpen) queueResetStreams();
   viewerMsg = msg;
   viewerSubIndex = null;
   viewerDuration = null;
+  viewerSeekBase = 0;
+  viewerSubStart = 0;
+  viewerSubEnd = 0;
+  viewerSubSeq++;
+  viewerSubLoadingSeq = 0;
   const body = $("#viewer-body");
   body.replaceChildren();
   $("#viewer-tracks").replaceChildren();
   $("#viewer-title").textContent = displayName(msg);
   const kind = viewerKind(msg);
-  // mkv/avi go through ffmpeg transcode in the built-in player; nudge toward VLC,
-  // which streams the raw seekable file more stably (best for long videos).
+  const isVideo = kind === "video" || kind === "video-transcode";
+  for (const id of EXTERNAL_PLAYER_ORDER) {
+    const barBtn = $(`#viewer-open-${id}`);
+    if (barBtn) barBtn.hidden = !(isVideo && state.externalPlayers?.[id]);
+  }
+  // mkv/avi go through ffmpeg transcode in the built-in player; nudge toward an
+  // external player, which streams the raw seekable file natively.
   const hint = $("#viewer-hint");
   if (kind === "video-transcode") {
+    updateExternalHintButtons();
     $(".viewer-hint-text", hint).textContent =
-      "For long videos, Open in VLC for more stable streaming.";
+      `For long videos, open in ${externalHintTargetText()} for more stable streaming.`;
     hint.hidden = false;
   } else {
     hint.hidden = true;
@@ -133,13 +301,12 @@ function openViewer(msg) {
     el.className = "viewer-image";
     el.alt = displayName(msg);
     el.onerror = () => { body.textContent = "Failed to load preview."; };
-  } else if (kind === "video" || kind === "video-transcode") {
+  } else if (isVideo) {
     el = document.createElement("video");
     el.className = "viewer-video";
     el.controls = true;
     el.autoplay = true;
-    el.onerror = () => offerVlcFallback();
-    setupVideoTracks(el, msg, kind);
+    el.onerror = () => offerExternalFallback();
   } else if (kind === "audio") {
     el = document.createElement("audio");
     el.className = "viewer-audio";
@@ -150,26 +317,51 @@ function openViewer(msg) {
     el.className = "viewer-pdf";
     el.title = displayName(msg);
   }
-  el.src = url;
   body.appendChild(el);
   $("#viewer").hidden = false;
+  const waitReset = pendingReset;
+  waitReset.then(() => {
+    if (seq !== openSeq || viewerMsg !== msg) return;
+    el.src = url;
+    if (kind === "video" || kind === "video-transcode") {
+      setupVideoTracks(el, msg, kind, seq);
+    }
+  });
 }
 
-export function closeViewer() {
+export function closeViewer({ reset = true } = {}) {
+  openSeq++;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    try {
+      const res = document.exitFullscreen?.() ?? document.webkitExitFullscreen?.();
+      if (res && typeof res.catch === "function") res.catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+  if ($("#viewer").hidden && !viewerMsg) return;
   teardownViewerMedia();
   $("#viewer").hidden = true;
   $("#viewer-hint").hidden = true;
+  for (const id of EXTERNAL_PLAYER_ORDER) {
+    const barBtn = $(`#viewer-open-${id}`);
+    if (barBtn) barBtn.hidden = true;
+  }
   $("#viewer-body").replaceChildren();
   $("#viewer-tracks").replaceChildren();
   viewerMsg = null;
   viewerSubIndex = null;
   viewerDuration = null;
+  viewerSeekBase = 0;
   viewerSubStart = 0;
   viewerSubEnd = 0;
-  viewerSubLoading = false;
-  // Drop every server-side stream so the next open starts clean (and nothing
-  // lingers to fight a VLC handoff). Fire-and-forget — nothing connects yet.
-  api.resetStreams().catch(() => {});
+  viewerSubSeq++;
+  viewerSubLoadingSeq = 0;
+  if (reset) {
+    // Drop every server-side stream so the next open starts clean (and nothing
+    // lingers to fight a VLC handoff).
+    queueResetStreams();
+  }
 }
 
 // Human label for an audio/subtitle track from its metadata.
@@ -202,14 +394,14 @@ function buildTrackSelect(labelText, options, onChange) {
 // Probe the file's tracks and, when there is a choice, add Audio / Subtitles
 // pickers to the viewer bar. Audio switching reloads the transcode stream with
 // the chosen track; subtitles are pulled on demand as WebVTT <track>s.
-async function setupVideoTracks(videoEl, msg, kind) {
+async function setupVideoTracks(videoEl, msg, kind, seq) {
   let tracks;
   try {
     tracks = await api.mediaTracks(msg.chat_id, msg.message_id);
   } catch {
     return;
   }
-  if (viewerMsg !== msg) return; // viewer closed/changed while probing
+  if (seq !== openSeq || viewerMsg !== msg) return; // viewer closed/reopened while probing
   viewerDuration = tracks.duration ?? null;
   const host = $("#viewer-tracks");
   const audio = tracks.audio || [];
@@ -248,15 +440,22 @@ async function setupVideoTracks(videoEl, msg, kind) {
 // rebuilt fresh for the new stream once it is ready.
 function switchAudioTrack(videoEl, msg, audioIndex) {
   const wasPlaying = !videoEl.paused;
-  const seek = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+  const seek = effectiveMediaTime(videoEl.currentTime, viewerSeekBase);
+  viewerSeekBase = seek;
   const hadSub = viewerSubIndex != null;
+  viewerSubSeq++;
+  viewerSubLoadingSeq = 0;
   for (const t of videoEl.querySelectorAll("track")) t.remove();
   videoEl.src = api.mediaTranscodeUrl(msg.chat_id, msg.message_id, CAN_HEVC, audioIndex, seek);
   videoEl.load();
   if (hadSub) {
+    const seq = openSeq;
     videoEl.addEventListener(
       "loadeddata",
-      () => loadSubtitleWindow(videoEl, msg, videoEl.currentTime),
+      () => {
+        if (seq !== openSeq || viewerMsg !== msg || viewerSubIndex == null) return;
+        loadSubtitleWindow(videoEl, msg, effectiveMediaTime(videoEl.currentTime, viewerSeekBase));
+      },
       { once: true },
     );
   }
@@ -285,7 +484,8 @@ function loadSubtitleWindow(videoEl, msg, fromTime) {
   const start = Math.max(0, fromTime - SUBTITLE_SEEK_MARGIN);
   viewerSubStart = start;
   viewerSubEnd = start + SUBTITLE_WINDOW;
-  viewerSubLoading = true;
+  const seq = ++viewerSubSeq;
+  viewerSubLoadingSeq = seq;
   for (const t of videoEl.querySelectorAll("track")) t.remove();
   const el = document.createElement("track");
   el.kind = "subtitles";
@@ -297,18 +497,33 @@ function loadSubtitleWindow(videoEl, msg, fromTime) {
   // Re-assert mode once cues have loaded — setting it too early can be ignored.
   el.addEventListener(
     "load",
-    () => { viewerSubLoading = false; applySubtitle(videoEl); },
+    () => {
+      if (seq !== viewerSubSeq) {
+        el.remove();
+        return;
+      }
+      viewerSubLoadingSeq = 0;
+      applySubtitle(videoEl);
+    },
     { once: true },
   );
-  el.addEventListener("error", () => { viewerSubLoading = false; }, { once: true });
+  el.addEventListener(
+    "error",
+    () => {
+      if (seq === viewerSubSeq) viewerSubLoadingSeq = 0;
+    },
+    { once: true },
+  );
   videoEl.appendChild(el);
   applySubtitle(videoEl);
 }
 
 // As playback advances past (or seeks out of) the loaded window, fetch the next.
 function maybeRefreshSubtitle(videoEl, msg) {
-  if (viewerSubIndex == null || viewerSubLoading) return;
-  const now = videoEl.currentTime;
+  if (viewerSubIndex == null || (viewerSubLoadingSeq !== 0 && viewerSubLoadingSeq === viewerSubSeq)) {
+    return;
+  }
+  const now = effectiveMediaTime(videoEl.currentTime, viewerSeekBase);
   if (now > viewerSubEnd - SUBTITLE_REFRESH_AHEAD || now < viewerSubStart) {
     loadSubtitleWindow(videoEl, msg, now);
   }
@@ -316,12 +531,13 @@ function maybeRefreshSubtitle(videoEl, msg) {
 
 function selectSubtitle(videoEl, msg, value) {
   viewerSubIndex = value === "off" ? null : Number(value);
+  viewerSubSeq++;
+  viewerSubLoadingSeq = 0;
   if (viewerSubIndex == null) {
     for (const t of videoEl.querySelectorAll("track")) t.remove();
     return;
   }
-  const now = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
-  loadSubtitleWindow(videoEl, msg, now);
+  loadSubtitleWindow(videoEl, msg, effectiveMediaTime(videoEl.currentTime, viewerSeekBase));
 }
 
 /* -------- Downloads -------- */
@@ -336,6 +552,7 @@ async function startDownload(msg, action) {
     toast(`Download failed: ${e.message}`);
     return;
   }
+  notifyTransferActivity();
   const prefix = action.open ? "↗" : "⬇";
   const t = toast(`${prefix} ${displayName(msg)}`, true);
   const cancel = document.createElement("button");
@@ -384,6 +601,10 @@ export async function downloadFolderItems(msgs, folderName) {
   for (let i = 0; i < msgs.length && !cancelled; i++) {
     const msg = msgs[i];
     label.textContent = `⬇ ${folderName}: ${i + 1}/${msgs.length} — ${displayName(msg)}`;
+    if (progress) {
+      progress.value = 0;
+      progress.max = 1;
+    }
     let job;
     try {
       job = await api.downloads.start(msg.chat_id, msg.message_id, msg.file_name);
@@ -391,6 +612,7 @@ export async function downloadFolderItems(msgs, folderName) {
       failed++;
       continue;
     }
+    notifyTransferActivity();
     currentJobId = job.id;
     const status = await awaitJobStatus(job.id, progress);
     if (status === "done") { done++; lastDoneJobId = job.id; }
@@ -398,6 +620,7 @@ export async function downloadFolderItems(msgs, folderName) {
     else failed++;
   }
   currentJobId = null;
+  notifyTransferActivity();
   cancel.remove();
   progress?.remove();
 
@@ -420,11 +643,18 @@ export async function downloadFolderItems(msgs, folderName) {
 
 // Poll one job to a terminal state, updating the shared progress bar.
 async function awaitJobStatus(jobId, progress) {
+  let pollErrors = 0;
   while (true) {
     await new Promise((r) => setTimeout(r, 600));
     let job;
-    try { job = await api.downloads.get(jobId); }
-    catch { return "error"; }
+    try {
+      job = await api.downloads.get(jobId);
+      pollErrors = 0;
+    } catch {
+      pollErrors++;
+      if (pollErrors >= 5) return "error";
+      continue;
+    }
     if (progress && job.total) { progress.max = job.total; progress.value = job.received; }
     if (job.status === "done" || job.status === "error" || job.status === "cancelled") {
       return job.status;
@@ -443,6 +673,7 @@ async function pollDownload(jobId, toastEl, action) {
     catch (e) { label.textContent = `Error: ${e.message}`; return; }
     if (job.total) { progress.max = job.total; progress.value = job.received; }
     if (job.status === "cancelled") {
+      notifyTransferActivity();
       label.textContent = "Download canceled";
       cancelBtn?.remove();
       progress?.remove();
@@ -450,6 +681,7 @@ async function pollDownload(jobId, toastEl, action) {
       return;
     }
     if (job.status === "done") {
+      notifyTransferActivity();
       cancelBtn?.remove();
       label.textContent = "Download complete";
       const reveal = document.createElement("button");
@@ -479,6 +711,7 @@ async function pollDownload(jobId, toastEl, action) {
       return;
     }
     if (job.status === "error") {
+      notifyTransferActivity();
       label.textContent = `Error: ${job.error}`;
       cancelBtn?.remove();
       progress?.remove();

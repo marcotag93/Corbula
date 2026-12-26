@@ -19,8 +19,12 @@ const CONFIG = {
 // the layout faithful while making the pass ~O(n).
 const GRID_THRESHOLD = 200;
 const REPULSE_CUTOFF = 600;
+const ALPHA_MIN = 0.005;
+const VEL_EPS = 0.05;
+const LABEL_EPS = 0.01;
 
-const TEAL = "#41d3da";
+const ACCENT = "#41d3da";
+const DEFAULT_NODE_COLOR = "#41d3da";
 export const ZOOM_MIN = 0.3;
 export const ZOOM_MAX = 3;
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -60,14 +64,18 @@ export class CorbulaGraph {
     this.down = null;
     this.moved = false;
     this.alpha = 1; // simulation temperature
+    this._raf = null;
+    this._ready = false;
+    this._destroyed = false;
+    this._loop = this._loop.bind(this);
 
     this._build();
     this._bind();
     this.resize();
     this._settle(160); // pre-settle so the first paint is organized, not a ring
-    this._draw();
-    this._loop = this._loop.bind(this);
-    this._raf = requestAnimationFrame(this._loop);
+    if (this.W > 0 && this.H > 0) this._draw();
+    this._ready = true;
+    this._wake();
   }
 
   // ---- build node/link working set ----------------------------------
@@ -125,13 +133,36 @@ export class CorbulaGraph {
 
   // ---- sizing --------------------------------------------------------
   resize() {
+    if (this._destroyed) return;
     const rect = this.canvas.getBoundingClientRect();
-    this.W = rect.width;
-    this.H = rect.height;
-    this.canvas.width = Math.round(rect.width * this.dpr);
-    this.canvas.height = Math.round(rect.height * this.dpr);
+    const w = rect.width;
+    const h = rect.height;
+    if (w <= 0 || h <= 0) {
+      this.W = w;
+      this.H = h;
+      this._pause();
+      return;
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(h * dpr);
+    if (
+      w === this.W &&
+      h === this.H &&
+      dpr === this.dpr &&
+      this.canvas.width === cw &&
+      this.canvas.height === ch
+    ) {
+      return;
+    }
+    this.dpr = dpr;
+    this.W = w;
+    this.H = h;
+    this.canvas.width = cw;
+    this.canvas.height = ch;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.alpha = Math.max(this.alpha, 0.7);
+    if (this.hover) this._tip(this.hover);
+    this._wake();
   }
 
   // ---- events --------------------------------------------------------
@@ -148,9 +179,16 @@ export class CorbulaGraph {
     this._onCtx = (e) => e.preventDefault();
     this._onLeave = () => {
       if (!this.dragging && !this.panning) {
+        const hadHover = this.hover !== null;
         this.hover = null;
+        this._tip(null);
         this._cursor("default");
+        if (hadHover) this._wake();
       }
+    };
+    this._onVisibility = () => {
+      if (document.hidden) this._pause();
+      else this._wake();
     };
     c.addEventListener("mousemove", this._onMove);
     c.addEventListener("mousedown", this._onDown);
@@ -158,6 +196,7 @@ export class CorbulaGraph {
     c.addEventListener("mouseleave", this._onLeave);
     c.addEventListener("wheel", this._onWheel, { passive: false });
     c.addEventListener("contextmenu", this._onCtx);
+    document.addEventListener?.("visibilitychange", this._onVisibility);
   }
 
   // Smooth multiplicative zoom on the mouse wheel; reports the new level so the
@@ -169,7 +208,11 @@ export class CorbulaGraph {
   }
 
   setZoom(z) {
-    this.zoom = clamp(z, ZOOM_MIN, ZOOM_MAX);
+    const next = clamp(z, ZOOM_MIN, ZOOM_MAX);
+    if (next === this.zoom) return;
+    this.zoom = next;
+    if (this.hover) this._tip(this.hover);
+    this._wake();
   }
 
   _pos(e) {
@@ -217,6 +260,8 @@ export class CorbulaGraph {
       this.panY += e.clientY - this.panning.y;
       this.panning.x = e.clientX;
       this.panning.y = e.clientY;
+      if (this.hover) this._tip(this.hover);
+      this._wake();
       return;
     }
     const p = this._pos(e);
@@ -230,12 +275,14 @@ export class CorbulaGraph {
       h.vy = 0;
       this.alpha = Math.max(this.alpha, 0.6); // keep physics lively while dragging
       if (Math.hypot(p.x - this.down.x, p.y - this.down.y) > 4) this.moved = true;
+      this._wake();
       return;
     }
     const h = this._hit(p);
     if (h !== this.hover) {
       this.hover = h;
       this._tip(h);
+      this._wake();
     }
     this._cursor(h ? "pointer" : "default");
   }
@@ -246,6 +293,7 @@ export class CorbulaGraph {
       e.preventDefault();
       this.panning = { x: e.clientX, y: e.clientY };
       this._cursor("grabbing");
+      this._wake();
       return;
     }
     if (e.button !== 0) return;
@@ -258,8 +306,6 @@ export class CorbulaGraph {
     // Keep the grab point on the sphere stable as the cursor moves.
     this.grabDx = h.x - p.x;
     this.grabDy = h.y - p.y;
-    // Works for now, to refactor and optimize ##TODO 
-    // Include more inertia when sphere slows down / stops motion ##TODO
     // Free the grabbed sphere's connected cluster so the springs can pull it
     // along; the grabbed sphere itself is pinned to the cursor in _move.
     this.dragGroup = this._component(h.id);
@@ -278,6 +324,7 @@ export class CorbulaGraph {
       this.panning = null;
       this.onPan(this.panX, this.panY);
       this._cursor(this.hover ? "pointer" : "default");
+      this._wake();
       return;
     }
     if (!this.dragging) return;
@@ -309,6 +356,7 @@ export class CorbulaGraph {
     this.down = null;
     this.dragGroup = null;
     this._cursor(this.hover ? "pointer" : "default");
+    this._wake();
   }
 
   _tip(n) {
@@ -362,7 +410,6 @@ export class CorbulaGraph {
       }
       return;
     }
-    // To refactor and optimize ##TODO 
     // Bucket nodes into REPULSE_CUTOFF-sized cells; two nodes within the cutoff
     // share a cell or touch a neighbour, so scanning the 3x3 block around each
     // node finds every meaningful pair in ~O(n).
@@ -393,23 +440,26 @@ export class CorbulaGraph {
   _tick() {
     const ns = this.nodes;
     const a = this.alpha;
-    this._repulse();
-    // springs (links)
-    for (const l of this.links) {
-      const A = l.source;
-      const B = l.target;
-      const dx = B.x - A.x;
-      const dy = B.y - A.y;
-      const d = Math.hypot(dx, dy) || 0.01;
-      const rest = A.r + B.r + CONFIG.linkDist;
-      const f = (d - rest) * CONFIG.springK;
-      const fx = (dx / d) * f;
-      const fy = (dy / d) * f;
-      A.vx += fx;
-      A.vy += fy;
-      B.vx -= fx;
-      B.vy -= fy;
+    if (a > 0) {
+      this._repulse();
+      // springs (links)
+      for (const l of this.links) {
+        const A = l.source;
+        const B = l.target;
+        const dx = B.x - A.x;
+        const dy = B.y - A.y;
+        const d = Math.hypot(dx, dy) || 0.01;
+        const rest = A.r + B.r + CONFIG.linkDist;
+        const f = (d - rest) * CONFIG.springK;
+        const fx = (dx / d) * f;
+        const fy = (dy / d) * f;
+        A.vx += fx;
+        A.vy += fy;
+        B.vx -= fx;
+        B.vy -= fy;
+      }
     }
+    let maxSpeed = 0;
     // centering + integrate
     for (const n of ns) {
       if (n.fixed) {
@@ -417,12 +467,20 @@ export class CorbulaGraph {
         n.vy = 0;
         continue;
       }
-      n.vx += -n.x * CONFIG.centerK;
-      n.vy += -n.y * CONFIG.centerK;
+      if (a > 0) {
+        n.vx += -n.x * CONFIG.centerK;
+        n.vy += -n.y * CONFIG.centerK;
+      }
       n.vx *= CONFIG.damping;
       n.vy *= CONFIG.damping;
       n.vx = clamp(n.vx, -90, 90);
       n.vy = clamp(n.vy, -90, 90);
+      const speed = Math.max(Math.abs(n.vx), Math.abs(n.vy));
+      if (a === 0 && speed < VEL_EPS) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
       n.x += n.vx * clamp(a + 0.25, 0.3, 1.2);
       n.y += n.vy * clamp(a + 0.25, 0.3, 1.2);
       if (!isFinite(n.x)) {
@@ -433,16 +491,40 @@ export class CorbulaGraph {
         n.y = 0;
         n.vy = 0;
       }
+      if (speed > maxSpeed) maxSpeed = speed;
     }
-    this.alpha *= 0.985;
-    if (this.alpha < 0.02) this.alpha = 0.02;
+    if (a > 0) {
+      this.alpha *= 0.985;
+      if (this.alpha < ALPHA_MIN) this.alpha = 0;
+    }
+    return maxSpeed >= VEL_EPS;
   }
 
   // ---- render --------------------------------------------------------
-  _loop() {
-    this._tick();
-    this._draw();
+  _canRun() {
+    return this._ready && !this._destroyed && !document.hidden && this.W > 0 && this.H > 0;
+  }
+
+  _wake() {
+    if (this._raf !== null || !this._canRun()) return;
     this._raf = requestAnimationFrame(this._loop);
+  }
+
+  _pause() {
+    if (this._raf !== null) {
+      cancelAnimationFrame(this._raf);
+      this._raf = null;
+    }
+  }
+
+  _loop() {
+    this._raf = null;
+    if (!this._canRun()) return;
+    const moving = this._tick();
+    const labelsMoving = this._draw();
+    if (this.alpha > 0 || moving || labelsMoving) {
+      this._raf = requestAnimationFrame(this._loop);
+    }
   }
 
   _draw() {
@@ -465,7 +547,7 @@ export class CorbulaGraph {
       const on = !hv || (lit(l.source.id) && lit(l.target.id) && (l.source.id === hv.id || l.target.id === hv.id));
       const base = CONFIG.linkAlpha;
       const al = hv ? (on ? base * 2.4 : base * 0.28) : base;
-      const col = l.kind === "bind" ? TEAL : "#aeb6c4";
+      const col = l.kind === "bind" ? ACCENT : "#97989c";
       ctx.strokeStyle = rgba(col, al);
       ctx.lineWidth = on && hv ? 1.7 : 1.1;
       ctx.beginPath();
@@ -487,31 +569,39 @@ export class CorbulaGraph {
     // nodes
     for (const n of this.nodes) {
       const dim = hv && !lit(n.id);
-      const col = n.color || TEAL;
+      const col = n.color || DEFAULT_NODE_COLOR;
       ctx.globalAlpha = dim ? 0.32 : 1;
       this._glow(ctx, n, col, hv && n.id === hv.id);
       ctx.globalAlpha = 1;
     }
 
     // labels
+    let labelsMoving = false;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (const n of this.nodes) {
       const near = !hv || n.id === hv.id || this.adj[hv.id].has(n.id);
       const target = n.big || (hv && near) ? 1 : 0;
-      n.la += (target - n.la) * 0.18;
+      const diff = target - n.la;
+      if (Math.abs(diff) < LABEL_EPS) {
+        n.la = target;
+      } else {
+        n.la += diff * 0.18;
+        labelsMoving = true;
+      }
       if (n.la < 0.03) continue;
       const dim = hv && !near;
       ctx.font = CONFIG.labelFont;
       ctx.globalAlpha = n.la * (dim ? 0.35 : 1);
       ctx.lineWidth = 3;
-      ctx.strokeStyle = "rgba(8,9,12,.85)";
+      ctx.strokeStyle = "rgba(24,24,26,.92)";
       ctx.strokeText(n.label, n.x, n.y + n.r + 7);
-      ctx.fillStyle = hv && n.id === hv.id ? "#fff" : "#cdd2da";
+      ctx.fillStyle = hv && n.id === hv.id ? "#fff" : "#d4d5d8";
       ctx.fillText(n.label, n.x, n.y + n.r + 7);
       ctx.globalAlpha = 1;
     }
     ctx.restore();
+    return labelsMoving;
   }
 
   _glow(ctx, n, col, focus) {
@@ -542,7 +632,7 @@ export class CorbulaGraph {
 
   _bg(ctx, W, H) {
     const g = ctx.createRadialGradient(W / 2, H / 2, 30, W / 2, H / 2, Math.max(W, H) * 0.7);
-    g.addColorStop(0, "rgba(65,211,218,.025)");
+    g.addColorStop(0, "rgba(65,211,218,.02)");
     g.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
@@ -550,10 +640,12 @@ export class CorbulaGraph {
 
   reheat() {
     this.alpha = 1;
+    this._wake();
   }
 
   destroy() {
-    cancelAnimationFrame(this._raf);
+    this._destroyed = true;
+    this._pause();
     if (this._ro) this._ro.disconnect();
     this.canvas.removeEventListener("mousemove", this._onMove);
     this.canvas.removeEventListener("mousedown", this._onDown);
@@ -561,5 +653,6 @@ export class CorbulaGraph {
     this.canvas.removeEventListener("mouseleave", this._onLeave);
     this.canvas.removeEventListener("wheel", this._onWheel);
     this.canvas.removeEventListener("contextmenu", this._onCtx);
+    document.removeEventListener?.("visibilitychange", this._onVisibility);
   }
 }

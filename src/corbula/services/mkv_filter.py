@@ -41,6 +41,7 @@ _SKIP_IDS = frozenset(
 
 _ALIGN = 4096  # Telegram GetFile offsets must be 4 KiB-aligned.
 _SEEK_SKIP_THRESHOLD = 1 << 20  # only re-open the download for skips bigger than this
+_MAX_SKIP_BYTES = 1 << 30  # never seek past a corrupt/impossible element size (> 1 GiB)
 _UNKNOWN_SIZE = b"\x01\xff\xff\xff\xff\xff\xff\xff"  # 8-byte "unknown length" VINT
 _MAX_ID_LEN = 4  # EBML element IDs are 1 to 4 bytes
 _MAX_SIZE_LEN = 8  # EBML size descriptors are 1 to 8 bytes
@@ -74,6 +75,11 @@ class _Reader:
         self._pos += len(data)
         return data
 
+    def _unread(self, data: bytes) -> None:
+        if data:
+            self._buf[:0] = data
+            self._pos -= len(data)
+
     async def read_id(self) -> tuple[int | None, bytes]:
         first = await self.read(1)
         if not first:
@@ -83,8 +89,14 @@ class _Reader:
         while length <= _MAX_ID_LEN and not (first[0] & mask):
             mask >>= 1
             length += 1
+        if length > _MAX_ID_LEN:
+            self._unread(first)
+            return None, b""
         rest = await self.read(length - 1)
         raw = first + rest
+        if len(rest) < length - 1:
+            self._unread(raw)
+            return None, b""
         return int.from_bytes(raw, "big"), raw
 
     async def read_size(self) -> tuple[int | None, bytes]:
@@ -96,11 +108,19 @@ class _Reader:
         while length <= _MAX_SIZE_LEN and not (first[0] & mask):
             mask >>= 1
             length += 1
+        if length > _MAX_SIZE_LEN:
+            self._unread(first)
+            return None, b""
         rest = await self.read(length - 1)
         raw = first + rest
+        if len(rest) < length - 1:
+            self._unread(raw)
+            return None, b""
         value = first[0] & (mask - 1)
         for b in rest:
             value = (value << 8) | b
+        if value == (1 << (7 * length)) - 1:
+            return None, raw
         return value, raw
 
     async def skip(self, n: int) -> None:
@@ -153,6 +173,29 @@ async def _forward_element(
         yield data
 
 
+async def _passthrough(reader: _Reader, prefix: bytes = b"") -> AsyncGenerator[bytes, None]:
+    if prefix:
+        yield prefix
+    async for chunk in reader.drain():
+        yield chunk
+
+
+async def _finish_at_cluster(
+    reader: _Reader, header: bytes, seek_to: int | None
+) -> AsyncGenerator[bytes, None]:
+    if seek_to is not None and seek_to > reader._pos:
+        # Resume mid-file: jump to the requested byte offset and forward
+        # the rest. ffmpeg's Matroska demuxer resyncs to the next cluster,
+        # so we needn't land exactly on a cluster boundary.
+        await reader.skip(seek_to - reader._pos)
+        async for chunk in _passthrough(reader):
+            yield chunk
+        return
+    # Media starts here — forward this cluster and everything after.
+    async for chunk in _passthrough(reader, header):
+        yield chunk
+
+
 async def _filter_children(
     reader: _Reader, seek_to: int | None = None
 ) -> AsyncGenerator[bytes, None]:
@@ -160,23 +203,20 @@ async def _filter_children(
     while True:
         cid, cid_raw = await reader.read_id()
         if cid is None:
+            async for chunk in _passthrough(reader):
+                yield chunk
             return
         csize, csize_raw = await reader.read_size()
-        if csize is None:
+        if csize is None and not csize_raw:
+            async for chunk in _passthrough(reader, cid_raw):
+                yield chunk
             return
         if cid == _CLUSTER_ID:
-            cluster_start = reader._pos - len(cid_raw) - len(csize_raw)
-            if seek_to is not None and cluster_start < seek_to:
-                # Resume mid-file: jump to the requested byte offset and forward
-                # the rest. ffmpeg's Matroska demuxer resyncs to the next cluster,
-                # so we needn't land exactly on a cluster boundary.
-                await reader.skip(seek_to - reader._pos)
-                async for chunk in reader.drain():
-                    yield chunk
-                return
-            # Media starts here — forward this cluster and everything after.
-            yield cid_raw + csize_raw
-            async for chunk in reader.drain():
+            async for chunk in _finish_at_cluster(reader, cid_raw + csize_raw, seek_to):
+                yield chunk
+            return
+        if csize is None or (cid in _SKIP_IDS and csize > _MAX_SKIP_BYTES):
+            async for chunk in _passthrough(reader, cid_raw + csize_raw):
                 yield chunk
             return
         if cid in _SKIP_IDS:
@@ -194,22 +234,28 @@ async def filter_mkv(
         ebml_id, ebml_raw = await reader.read_id()
         if ebml_id != _EBML_ID:
             # Not mkv — pass the whole stream through untouched.
-            yield ebml_raw
-            async for chunk in reader.drain():
+            async for chunk in _passthrough(reader, ebml_raw):
                 yield chunk
             return
 
         ebml_size, ebml_size_raw = await reader.read_size()
-        async for chunk in _forward_element(reader, ebml_raw, ebml_size or 0, ebml_size_raw):
+        if ebml_size is None:
+            async for chunk in _passthrough(reader, ebml_raw + ebml_size_raw):
+                yield chunk
+            return
+        async for chunk in _forward_element(reader, ebml_raw, ebml_size, ebml_size_raw):
             yield chunk
 
         seg_id, seg_raw = await reader.read_id()
         if seg_id != _SEGMENT_ID:
-            yield seg_raw
-            async for chunk in reader.drain():
+            async for chunk in _passthrough(reader, seg_raw):
                 yield chunk
             return
-        await reader.read_size()  # original Segment length, replaced below
+        seg_size, seg_size_raw = await reader.read_size()
+        if seg_size is None and not seg_size_raw:
+            async for chunk in _passthrough(reader, seg_raw):
+                yield chunk
+            return
         yield seg_raw + _UNKNOWN_SIZE
 
         async for chunk in _filter_children(reader, seek_to):

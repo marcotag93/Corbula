@@ -16,7 +16,7 @@ package imports fine without it.
 from __future__ import annotations
 
 from .bridge import AsyncBridge, LoopThread
-from .reader import DownloadThrottle, SequentialReader
+from .reader import DownloadThrottle, PartCache, SequentialReader
 from .tree import DirectoryListing, DirEntry, FileEntry, MountTree
 from .writer import SpoolWriter
 
@@ -28,6 +28,7 @@ __all__ = [
     "FileEntry",
     "LoopThread",
     "MountTree",
+    "PartCache",
     "SequentialReader",
     "SpoolWriter",
 ]

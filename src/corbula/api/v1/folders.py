@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import asdict
-from pathlib import Path
 from typing import BinaryIO
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -13,13 +12,15 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from ...services import revision
 from ...services.browse_service import BrowseService
 from ...services.folder_service import (
+    FolderNotFoundError,
     FolderService,
     FolderSnapshotDTO,
+    InvalidFolderStructureError,
     LibraryExportDTO,
     RemovedItemDTO,
     SnapshotFolderDTO,
 )
-from ...services.sync_service import SyncService
+from ...services.picker_tokens import consume_upload_token
 from ...services.upload_service import (
     FileTooLargeError,
     StorageLimitExceededError,
@@ -27,13 +28,19 @@ from ...services.upload_service import (
     UploadService,
     upload_progress,
 )
+from ...telegram.readers import ChatNotAllowedError, TelegramReader
 from ..dependencies import (
     get_browse_service,
     get_folder_service,
-    get_sync_service,
+    get_reader,
     get_upload_service,
 )
 from ..schemas import (
+    BulkFolderItemsIn,
+    BulkFolderItemsOut,
+    BulkItemRefIn,
+    BulkMoveItemsIn,
+    BulkMoveItemsOut,
     FolderClearOut,
     FolderColorIn,
     FolderIn,
@@ -46,6 +53,8 @@ from ..schemas import (
     FolderReorderIn,
     FolderRevisionOut,
     FolderSnapshotOut,
+    FolderStatOut,
+    FolderStatsOut,
     FolderUploadChannelIn,
     LibraryExportOut,
     LibraryImportResultOut,
@@ -79,23 +88,38 @@ async def folder_revision() -> FolderRevisionOut:
     return FolderRevisionOut(revision=revision.current())
 
 
+@router.get("/stats", response_model=FolderStatsOut)
+async def folder_stats(
+    service: BrowseService = Depends(get_browse_service),
+) -> FolderStatsOut:
+    """Per-folder item count and byte volume in one call for the Home graph.
+    Declared before ``/{folder_id}`` so the literal path wins."""
+    stats = await service.folder_stats()
+    return FolderStatsOut(folders=[FolderStatOut(**asdict(s)) for s in stats])
+
+
 @router.get("/search", response_model=LibrarySearchOut)
 async def search_library(
     q: str = Query("", max_length=256),
     kind: list[str] | None = Query(None),
     min_size: int | None = Query(None, ge=0),
     max_size: int | None = Query(None, ge=0),
+    tag: list[str] | None = Query(None),
     limit: int = Query(200, ge=1, le=1000),
     service: BrowseService = Depends(get_browse_service),
 ) -> LibrarySearchOut:
     """Search bookmarked media across the whole library (local DB, no Telegram
     search). Declared before ``/{folder_id}`` so the literal path wins."""
     hits = await service.search_library(
-        query=q, kinds=kind, min_size=min_size, max_size=max_size, limit=limit
+        query=q, kinds=kind, min_size=min_size, max_size=max_size, tags=tag, limit=limit
     )
     return LibrarySearchOut(
         items=[
-            LibrarySearchHitOut(message=MessageOut(**asdict(h.message)), folder_ids=h.folder_ids)
+            LibrarySearchHitOut(
+                message=MessageOut(**asdict(h.message)),
+                folder_ids=h.folder_ids,
+                tags=h.tags,
+            )
             for h in hits
         ]
     )
@@ -111,14 +135,74 @@ async def reorder_folders(
         raise HTTPException(status_code=409, detail="Invalid reorder (missing or cyclic)")
 
 
+@router.post("/items/bulk-link", response_model=BulkFolderItemsOut)
+async def bulk_link_items(
+    payload: BulkFolderItemsIn,
+    service: FolderService = Depends(get_folder_service),
+) -> BulkFolderItemsOut:
+    try:
+        affected = await service.bulk_link_messages(
+            payload.folder_id, [(i.chat_id, i.message_id) for i in payload.items]
+        )
+    except FolderNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return BulkFolderItemsOut(
+        folder_id=payload.folder_id,
+        affected=[BulkItemRefIn(chat_id=c, message_id=m) for c, m in affected],
+        count=len(affected),
+    )
+
+
+@router.post("/items/bulk-unlink", response_model=BulkFolderItemsOut)
+async def bulk_unlink_items(
+    payload: BulkFolderItemsIn,
+    service: FolderService = Depends(get_folder_service),
+) -> BulkFolderItemsOut:
+    try:
+        affected = await service.bulk_unlink_messages(
+            payload.folder_id, [(i.chat_id, i.message_id) for i in payload.items]
+        )
+    except FolderNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return BulkFolderItemsOut(
+        folder_id=payload.folder_id,
+        affected=[BulkItemRefIn(chat_id=c, message_id=m) for c, m in affected],
+        count=len(affected),
+    )
+
+
+@router.post("/items/bulk-move", response_model=BulkMoveItemsOut)
+async def bulk_move_items(
+    payload: BulkMoveItemsIn,
+    service: FolderService = Depends(get_folder_service),
+) -> BulkMoveItemsOut:
+    try:
+        linked, unlinked = await service.bulk_move_messages(
+            payload.source_folder_id,
+            payload.target_folder_id,
+            [(i.chat_id, i.message_id) for i in payload.items],
+        )
+    except FolderNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    return BulkMoveItemsOut(
+        source_folder_id=payload.source_folder_id,
+        target_folder_id=payload.target_folder_id,
+        linked=[BulkItemRefIn(chat_id=c, message_id=m) for c, m in linked],
+        unlinked=[BulkItemRefIn(chat_id=c, message_id=m) for c, m in unlinked],
+    )
+
+
 @router.post("", response_model=FolderOut, status_code=status.HTTP_201_CREATED)
 async def create_folder(
     payload: FolderIn,
     service: FolderService = Depends(get_folder_service),
 ) -> FolderOut:
-    folder = await service.create_folder(
-        name=payload.name, parent_id=payload.parent_id, icon=payload.icon
-    )
+    try:
+        folder = await service.create_folder(
+            name=payload.name, parent_id=payload.parent_id, icon=payload.icon
+        )
+    except FolderNotFoundError:
+        raise HTTPException(status_code=404, detail="Parent folder not found") from None
     return FolderOut(**asdict(folder))
 
 
@@ -156,7 +240,13 @@ async def set_upload_channel(
     folder_id: int,
     payload: FolderUploadChannelIn,
     service: FolderService = Depends(get_folder_service),
+    reader: TelegramReader = Depends(get_reader),
 ) -> None:
+    if payload.chat_id is not None and not await reader.is_allowed_chat(payload.chat_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chat is not an owned channel or Saved Messages",
+        )
     if not await service.set_upload_channel(folder_id, payload.chat_id):
         raise HTTPException(status_code=404, detail="Folder not found")
 
@@ -206,7 +296,10 @@ async def restore_folder(
         folders=[SnapshotFolderDTO(**f.model_dump()) for f in payload.folders],
         items=[RemovedItemDTO(**i.model_dump()) for i in payload.items],
     )
-    restored = await service.restore_folder(snapshot)
+    try:
+        restored = await service.restore_folder(snapshot)
+    except InvalidFolderStructureError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     if restored is None:
         raise HTTPException(status_code=400, detail="Invalid snapshot")
     return FolderSnapshotOut(**asdict(restored))
@@ -227,20 +320,15 @@ async def export_library(
 async def import_library(
     payload: LibraryExportOut,
     service: FolderService = Depends(get_folder_service),
-    sync: SyncService = Depends(get_sync_service),
 ) -> LibraryImportResultOut:
     export = LibraryExportDTO(
         folders=[SnapshotFolderDTO(**f.model_dump()) for f in payload.folders],
         items=[RemovedItemDTO(**i.model_dump()) for i in payload.items],
     )
-    folders, items = await service.import_library(export)
-    # An import overwrites the whole structure: bump the sync epoch and push the
-    # new tree as a snapshot so every other machine adopts it on next pull.
-    if await sync.is_enabled():
-        try:
-            await sync.reset_epoch_and_push()
-        except Exception:
-            logger.warning("sync: epoch reset after import failed", exc_info=True)
+    try:
+        folders, items = await service.import_library(export)
+    except InvalidFolderStructureError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     return LibraryImportResultOut(folders=folders, items=items)
 
 
@@ -283,6 +371,8 @@ async def _run_upload(
         raise HTTPException(
             status_code=409, detail="No upload channel set for this folder"
         ) from None
+    except ChatNotAllowedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     except FileTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None
     except StorageLimitExceededError as exc:
@@ -326,10 +416,14 @@ async def upload_path_to_folder(
     progress_token: str | None = Query(default=None, max_length=64),
     service: UploadService = Depends(get_upload_service),
 ) -> UploadResultOut:
-    # The path comes from the launcher's native Open dialog (bridge
-    # ``pick_file``) — the GUI uses it where the webview's own file input is
-    # unreliable. The file streams from disk, never through the request body.
-    src_path = Path(payload.path)
+    # Redeem the single-use token registered by the launcher's native Open dialog
+    # so this endpoint never reads arbitrary caller-supplied paths.
+    src_path = consume_upload_token(payload.token)
+    if src_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired upload token",
+        )
     if not src_path.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     size = src_path.stat().st_size
@@ -340,9 +434,14 @@ async def upload_path_to_folder(
 @router.get("/{folder_id}", response_model=FolderListingOut)
 async def folder_contents(
     folder_id: int,
+    refresh: bool = Query(False),
     service: BrowseService = Depends(get_browse_service),
 ) -> FolderListingOut:
-    listing = await service.list_folder_contents(folder_id)
+    listing = (
+        await service.list_folder_contents(folder_id, force_refresh=True)
+        if refresh
+        else await service.list_folder_contents(folder_id)
+    )
     return FolderListingOut(
         folder_id=listing.folder_id,
         items=[MessageOut(**asdict(m)) for m in listing.items],
@@ -360,9 +459,12 @@ async def add_item(
     payload: FolderItemIn,
     service: FolderService = Depends(get_folder_service),
 ) -> FolderItemOut:
-    item = await service.link_message(
-        folder_id=folder_id, chat_id=payload.chat_id, message_id=payload.message_id
-    )
+    try:
+        item = await service.link_message(
+            folder_id=folder_id, chat_id=payload.chat_id, message_id=payload.message_id
+        )
+    except FolderNotFoundError:
+        raise HTTPException(status_code=404, detail="Folder not found") from None
     if item is None:
         raise HTTPException(status_code=409, detail="Item already linked in folder")
     return FolderItemOut(**asdict(item))
@@ -374,7 +476,7 @@ async def remove_item(
     item_id: int,
     service: FolderService = Depends(get_folder_service),
 ) -> None:
-    if not await service.unlink_message(item_id):
+    if not await service.unlink_message(item_id, folder_id=folder_id):
         raise HTTPException(status_code=404, detail="Item not found")
 
 

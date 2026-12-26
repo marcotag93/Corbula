@@ -20,7 +20,7 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
-_DEFAULT_TIMEOUT = 300.0
+_DEFAULT_TIMEOUT = 30.0
 
 
 class AsyncBridge:
@@ -39,16 +39,25 @@ class AsyncBridge:
         coro: Coroutine[object, object, _T],
         *,
         timeout: float | None = None,
-        cancel_on_timeout: bool = False,
+        cancel_on_timeout: bool = True,
     ) -> _T:
         """Run ``coro`` on the bridged loop and block for its result.
 
-        ``cancel_on_timeout`` cancels the scheduled coroutine if the wait times
-        out, instead of leaving it running on the loop. Write callbacks set it so
-        a stuck operation (e.g. a blocked loop — the 2026-06-01 deadlock mode)
-        fails fast and cleanly rather than orphaning work or wedging unmount.
+        Refuses calls from the bridged loop's own thread (would deadlock) and
+        cancels timed-out coroutines by default so stuck calls never orphan work.
         """
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            coro.close()
+            raise RuntimeError("AsyncBridge.run() cannot be called from the bridged event loop")
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except BaseException:
+            coro.close()
+            raise
         try:
             return future.result(self._timeout if timeout is None else timeout)
         except TimeoutError:  # on 3.11 this is concurrent.futures.TimeoutError
@@ -84,4 +93,5 @@ class LoopThread:
             return
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=5.0)
-        self._loop.close()
+        if not self._thread.is_alive():
+            self._loop.close()

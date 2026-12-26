@@ -18,10 +18,16 @@ the ``now_ms`` argument, which keeps it deterministically testable.
 
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 _WALL_WIDTH = 13
 _COUNTER_WIDTH = 6
+_MAX_WALL_MS = 10**_WALL_WIDTH - 1
+_MAX_COUNTER = 10**_COUNTER_WIDTH - 1
+_MAX_FUTURE_DRIFT_MS = 300_000
+HLC_RE = re.compile(r"^\d{13}\.\d{6}\.[a-zA-Z0-9_-]{1,19}$")
+_DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,19}$")
 
 
 class _Parts(NamedTuple):
@@ -30,11 +36,31 @@ class _Parts(NamedTuple):
     device_id: str
 
 
+def is_valid_hlc(stamp: object) -> bool:
+    return isinstance(stamp, str) and bool(HLC_RE.fullmatch(stamp))
+
+
+def _normalize(wall_ms: int, counter: int) -> tuple[int, int]:
+    wall_ms = max(0, wall_ms)
+    counter = max(0, counter)
+    if counter > _MAX_COUNTER:
+        carry, counter = divmod(counter, _MAX_COUNTER + 1)
+        wall_ms += carry
+    if wall_ms > _MAX_WALL_MS:
+        raise ValueError("HLC wall_ms overflow")
+    return wall_ms, counter
+
+
 def format_hlc(wall_ms: int, counter: int, device_id: str) -> str:
-    return f"{wall_ms:0{_WALL_WIDTH}d}.{counter:0{_COUNTER_WIDTH}d}.{device_id}"
+    if not _DEVICE_ID_RE.fullmatch(device_id):
+        raise ValueError(f"Invalid HLC device_id: {device_id!r}")
+    norm_wall, norm_counter = _normalize(wall_ms, counter)
+    return f"{norm_wall:0{_WALL_WIDTH}d}.{norm_counter:0{_COUNTER_WIDTH}d}.{device_id}"
 
 
 def parse_hlc(stamp: str) -> _Parts:
+    if not is_valid_hlc(stamp):
+        raise ValueError(f"Invalid HLC stamp: {stamp!r}")
     wall_str, counter_str, device_id = stamp.split(".", 2)
     return _Parts(int(wall_str), int(counter_str), device_id)
 
@@ -59,6 +85,10 @@ def merge(last: str | None, remote: str, now_ms: int, device_id: str) -> str:
         last_wall, last_counter = parts.wall_ms, parts.counter
     remote_parts = parse_hlc(remote)
     remote_wall, remote_counter = remote_parts.wall_ms, remote_parts.counter
+    max_wall = now_ms + _MAX_FUTURE_DRIFT_MS
+    if remote_wall > max_wall:
+        remote_wall = max_wall
+        remote_counter = 0
 
     wall = max(now_ms, last_wall, remote_wall)
     if wall == last_wall and wall == remote_wall:

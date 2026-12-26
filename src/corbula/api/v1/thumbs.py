@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 
-from ...services.thumbnail_cache import ThumbnailCache
+from ...services.thumbnail_cache import ThumbnailCache, detect_image_media_type
 from ...telegram.readers import TelegramReader
 from ..dependencies import get_reader, get_thumbnail_cache
 
@@ -31,4 +31,4 @@ async def get_thumb(
     dest = await cache.get_or_download(chat_id, message_id, _download)
     if dest is None:
         raise HTTPException(status_code=404, detail="No thumbnail")
-    return FileResponse(dest, media_type="image/jpeg", headers=_CACHE_HEADERS)
+    return FileResponse(dest, media_type=detect_image_media_type(dest), headers=_CACHE_HEADERS)

@@ -156,3 +156,50 @@ async def test_verify_success_resets_failure_count(db: Database) -> None:
         await service.verify_passcode("0000")
     assert await service.verify_passcode("1234") is True
     assert service._verify_failures == 0  # counter cleared, no lurking lockout
+
+
+async def test_set_and_disable_passcode_share_throttle(db: Database) -> None:
+    service = SecurityService(db=db)
+    await service.set_passcode("1234", current=None)
+
+    for _ in range(_VERIFY_FREE_ATTEMPTS):
+        with pytest.raises(PermissionError):
+            await service.set_passcode("5678", current="wrong")
+
+    with pytest.raises(PasscodeThrottledError):
+        await service.disable_passcode("1234")
+    with pytest.raises(PasscodeThrottledError):
+        await service.set_passcode("5678", current="1234")
+    with pytest.raises(PasscodeThrottledError):
+        await service.verify_passcode("1234")
+
+
+async def test_passcode_whitespace_consistent_between_set_and_verify(db: Database) -> None:
+    service = SecurityService(db=db)
+    await service.set_passcode("  1234  ", current=None)
+    assert await service.verify_passcode("1234") is True
+    assert await service.verify_passcode(" 1234 ") is True
+    await service.disable_passcode(" 1234 ")
+    assert (await service.get_status()).passcode_set is False
+
+
+async def test_on_unlock_fires_on_verify_and_disable_but_not_reset(db: Database) -> None:
+    unlocks = 0
+
+    def _on_unlock() -> None:
+        nonlocal unlocks
+        unlocks += 1
+
+    service = SecurityService(db=db, on_unlock=_on_unlock)
+    await service.set_passcode("1234", current=None)
+    service.lock()
+    assert await service.verify_passcode("1234") is True
+    assert unlocks == 1
+
+    await service.disable_passcode("1234")
+    assert unlocks == 2
+
+    await service.set_passcode("5678", current=None)
+    service.lock()
+    await service.reset()
+    assert unlocks == 2

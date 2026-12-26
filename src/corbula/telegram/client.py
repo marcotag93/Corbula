@@ -7,6 +7,7 @@ app data dir. The client is started lazily and shut down on app exit.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import stat
@@ -16,18 +17,42 @@ from functools import lru_cache
 from typing import Final
 
 from telethon import TelegramClient
+from telethon.errors import FloodWaitError
 
+from .. import __version__
 from ..config import Settings, TelegramCredentials, get_settings
+
+__all__ = [
+    "CredentialsNotConfiguredError",
+    "FloodGate",
+    "FloodWaitError",
+    "TelegramClientManager",
+    "get_client_manager",
+    "is_cryptg_active",
+    "secure_session_file",
+]
 
 logger = logging.getLogger(__name__)
 
+
+class CredentialsNotConfiguredError(RuntimeError):
+    """Raised when Telegram api_id / api_hash are missing from the OS keyring."""
+
+
 _DEVICE_MODEL: Final[str] = "Corbula"
 _SYSTEM_VERSION: Final[str] = "1.0"
-_APP_VERSION: Final[str] = "0.1.0"
+_APP_VERSION: Final[str] = __version__
 
 # Telethon's SQLiteSession appends '.session'; the journal/WAL sidecars share
 # the prefix and hold the same data, so they are tightened too.
 _SESSION_GLOB: Final[str] = "session.dat.session*"
+
+
+def is_cryptg_active() -> bool:
+    """Return True when Telethon loaded native AES-IGE acceleration via ``cryptg``."""
+    from telethon.crypto import aes  # noqa: PLC0415
+
+    return getattr(aes, "cryptg", None) is not None
 
 
 def secure_session_file(settings: Settings | None = None) -> None:
@@ -66,6 +91,9 @@ class FloodGate:
     def note(self, seconds: float) -> None:
         self._until = max(self._until, time.monotonic() + max(seconds, 0.0))
 
+    def remaining(self) -> float:
+        return max(0.0, self._until - time.monotonic())
+
     async def wait(self) -> None:
         delay = self._until - time.monotonic()
         if delay > 0:
@@ -88,8 +116,19 @@ class TelegramClientManager:
         async with self._lock:
             if self._client is not None and self._client.is_connected():
                 return self._client
-            self._client = self._build_client()
-            await self._client.connect()
+            if self._client is not None:
+                stale = self._client
+                self._client = None
+                with contextlib.suppress(Exception):
+                    await stale.disconnect()
+            client = self._build_client()
+            try:
+                await client.connect()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
+                raise
+            self._client = client
             secure_session_file(self._settings)
             logger.info("Telethon client connected")
             return self._client
@@ -97,7 +136,7 @@ class TelegramClientManager:
     def _build_client(self) -> TelegramClient:
         creds = TelegramCredentials.load()
         if creds is None:
-            raise RuntimeError(
+            raise CredentialsNotConfiguredError(
                 "Telegram api_id / api_hash not configured. "
                 "Run the first-run wizard or call TelegramCredentials.store()."
             )
@@ -116,13 +155,31 @@ class TelegramClientManager:
         return bool(await client.is_user_authorized())
 
     async def disconnect(self) -> None:
-        if self._client is None:
-            return
-        try:
-            await self._client.disconnect()
-        finally:
+        async with self._lock:
+            if self._client is None:
+                return
+            client = self._client
             self._client = None
-            logger.info("Telethon client disconnected")
+            try:
+                await client.disconnect()
+            finally:
+                logger.info("Telethon client disconnected")
+
+    async def clear_session(self) -> None:
+        """Disconnect and remove local Telethon session files (used on logout)."""
+        async with self._lock:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    await client.disconnect()
+                finally:
+                    logger.info("Telethon client disconnected")
+            for path in self._settings.data_dir.glob(_SESSION_GLOB):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Failed to remove local session file %s", path, exc_info=True)
 
 
 @lru_cache(maxsize=1)

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ...services.browse_service import BrowseService
+from ...telegram.readers import ChatNotAllowedError
 from ..dependencies import get_browse_service
 from ..schemas import ChatOut, ChatPageOut, MessageOut
 
@@ -42,13 +43,16 @@ async def list_messages(
     search: str | None = Query(default=None, max_length=256),
     service: BrowseService = Depends(get_browse_service),
 ) -> ChatPageOut:
-    page = await service.list_chat_page(
-        chat_id=chat_id,
-        offset_id=offset_id,
-        limit=limit,
-        media_only=media_only,
-        search=search,
-    )
+    try:
+        page = await service.list_chat_page(
+            chat_id=chat_id,
+            offset_id=offset_id,
+            limit=limit,
+            media_only=media_only,
+            search=search,
+        )
+    except ChatNotAllowedError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
     return ChatPageOut(
         items=[MessageOut(**asdict(m)) for m in page.items],
         next_offset_id=page.next_offset_id,

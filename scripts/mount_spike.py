@@ -112,6 +112,13 @@ class _FakeFolders:
         self._folders = [f for f in self._folders if f.id != folder_id]
         return len(self._folders) != before
 
+    async def delete_folder_if_empty(self, folder_id: int) -> bool:
+        if any(f.parent_id == folder_id for f in self._folders):
+            return False
+        if any(i.folder_id == folder_id for i in self._items):
+            return False
+        return await self.delete_folder(folder_id)
+
     async def rename_folder(self, folder_id: int, new_name: str) -> bool:
         return any(f.id == folder_id for f in self._folders)
 

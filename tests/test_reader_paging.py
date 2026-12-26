@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from telethon.tl.types import MessageMediaWebPage, WebPageEmpty
 
+from corbula.telegram.client import FloodGate
 from corbula.telegram.readers import TelegramReader
 
 pytestmark = pytest.mark.asyncio
@@ -51,6 +52,7 @@ class _FakeClient:
 class _FakeManager:
     def __init__(self, client: _FakeClient) -> None:
         self._client = client
+        self.flood_gate = FloodGate()
 
     async def get(self) -> _FakeClient:
         return self._client

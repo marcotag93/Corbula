@@ -92,14 +92,14 @@ class FolderItem(Base):
         UniqueConstraint("folder_id", "chat_id", "message_id", name="uq_folder_chat_message"),
         # Storage-usage dedup + unlink-by-ref look up by the (chat, message) pair.
         Index("ix_folder_items_chat_message", "chat_id", "message_id"),
+        # Covers list_by_folder (WHERE folder_id = ? ORDER BY added_at DESC, id DESC).
+        Index("ix_folder_items_folder_added", "folder_id", "added_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    folder_id: Mapped[int] = mapped_column(
-        ForeignKey("virtual_folders.id", ondelete="CASCADE"), index=True
-    )
-    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
-    message_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    folder_id: Mapped[int] = mapped_column(ForeignKey("virtual_folders.id", ondelete="CASCADE"))
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int] = mapped_column(BigInteger)
     # HLC stamp of the last link/unlink for this (folder, chat, message); drives
     # last-writer-wins on item membership during sync merges.
     last_hlc: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -171,3 +171,40 @@ class SyncTombstone(Base):
     kind: Mapped[str] = mapped_column(String(16))
     ref: Mapped[str] = mapped_column(String(128), index=True)
     hlc: Mapped[str] = mapped_column(String(40))
+
+
+class ItemTag(Base):
+    """Local tag attached to a Telegram message ``(chat_id, message_id)``."""
+
+    __tablename__ = "item_tags"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "message_id", "tag", name="uq_item_tag"),
+        Index("ix_item_tags_tag", "tag"),
+        Index("ix_item_tags_chat_message", "chat_id", "message_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int] = mapped_column(BigInteger)
+    tag: Mapped[str] = mapped_column(String(64))
+    last_hlc: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class SmartView(Base):
+    """Saved local library filter (query, kind, size bounds, required tags)."""
+
+    __tablename__ = "smart_views"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    uid: Mapped[str] = mapped_column(String(32), unique=True, index=True, default=_new_uid)
+    name: Mapped[str] = mapped_column(String(128))
+    query: Mapped[str] = mapped_column(String(256), default="")
+    kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    min_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    max_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tags_json: Mapped[str] = mapped_column(String(1024), default="[]")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    color: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_hlc: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

@@ -12,7 +12,7 @@ from ...mount.service import (
     MountStartTimeoutError,
     MountStatus,
 )
-from ..dependencies import get_mount_service
+from ..dependencies import get_mount_service, require_unlocked
 from ..schemas import MountIn, MountNoticesOut, MountStatusOut
 
 router = APIRouter(prefix="/mount", tags=["mount"])
@@ -33,7 +33,11 @@ async def get_mount_status(
     return out
 
 
-@router.get("/notices", response_model=MountNoticesOut)
+@router.get(
+    "/notices",
+    response_model=MountNoticesOut,
+    dependencies=[Depends(require_unlocked)],
+)
 async def get_mount_notices(
     service: MountService = Depends(get_mount_service),
 ) -> MountNoticesOut:
@@ -48,7 +52,11 @@ async def get_mount_activity(
     return {"active": service.active()}
 
 
-@router.post("", response_model=MountStatusOut)
+@router.post(
+    "",
+    response_model=MountStatusOut,
+    dependencies=[Depends(require_unlocked)],
+)
 async def mount_drive(
     payload: MountIn,
     service: MountService = Depends(get_mount_service),

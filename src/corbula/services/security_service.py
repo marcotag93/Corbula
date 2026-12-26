@@ -7,10 +7,12 @@ way Telegram's passcode lock does and is independent of the Telegram login.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..db.repositories import SettingRepo
@@ -47,12 +49,22 @@ class SecurityStatus:
 
 
 class SecurityService:
-    def __init__(self, db: Database | None = None) -> None:
+    def __init__(
+        self,
+        db: Database | None = None,
+        on_unlock: Callable[[], None] | None = None,
+    ) -> None:
         self._db = db or get_database()
+        self._on_unlock = on_unlock
+        self._lock = asyncio.Lock()
         self._unlocked = False
         self._passcode_set: bool | None = None  # memoized to keep is_locked off the DB
         self._verify_failures = 0
         self._verify_locked_until = 0.0
+
+    def _notify_unlock(self) -> None:
+        if self._on_unlock is not None:
+            self._on_unlock()
 
     def lock(self) -> None:
         self._unlocked = False
@@ -80,33 +92,50 @@ class SecurityService:
             lock_timeout_minutes=_coerce_timeout(raw_timeout),
         )
 
-    async def set_passcode(self, new_passcode: str, current: str | None) -> None:
-        cleaned = new_passcode.strip()
-        if len(cleaned) < MIN_PASSCODE_LENGTH:
-            raise ValueError(f"Passcode must be at least {MIN_PASSCODE_LENGTH} characters")
-        async with self._db.session() as session:
-            repo = SettingRepo(session)
-            stored = await repo.get(KEY_PASSCODE)
-            if stored and not _verify(stored, current or ""):
-                raise PermissionError("Current passcode is incorrect")
-            await repo.set(KEY_PASSCODE, _hash(cleaned))
-        self._passcode_set = True
-        self._unlocked = True
-        self._clear_throttle()
-
-    async def verify_passcode(self, passcode: str) -> bool:
+    async def _verify_stored(self, stored: str, candidate: str) -> bool:
+        """Verify ``candidate`` under the shared throttle off the event loop."""
         remaining = self._verify_locked_until - time.monotonic()
         if remaining > 0:
             raise PasscodeThrottledError(remaining)
-        async with self._db.session() as session:
-            stored = await SettingRepo(session).get(KEY_PASSCODE)
-        ok = stored is not None and _verify(stored, passcode)
+        ok = await asyncio.to_thread(_verify, stored, candidate.strip())
         if ok:
-            self._unlocked = True
             self._clear_throttle()
             return True
         self._register_failure()
         return False
+
+    async def set_passcode(self, new_passcode: str, current: str | None) -> None:
+        cleaned = new_passcode.strip()
+        if len(cleaned) < MIN_PASSCODE_LENGTH:
+            raise ValueError(f"Passcode must be at least {MIN_PASSCODE_LENGTH} characters")
+        async with self._lock:
+            async with self._db.session() as session:
+                stored = await SettingRepo(session).get(KEY_PASSCODE)
+            if stored and not await self._verify_stored(stored, current or ""):
+                raise PermissionError("Current passcode is incorrect")
+            hashed = await asyncio.to_thread(_hash, cleaned)
+            async with self._db.session() as session:
+                await SettingRepo(session).set(KEY_PASSCODE, hashed)
+            self._passcode_set = True
+            self._unlocked = True
+            self._clear_throttle()
+
+    async def verify_passcode(self, passcode: str) -> bool:
+        async with self._lock:
+            remaining = self._verify_locked_until - time.monotonic()
+            if remaining > 0:
+                raise PasscodeThrottledError(remaining)
+            async with self._db.session() as session:
+                stored = await SettingRepo(session).get(KEY_PASSCODE)
+            if stored is None:
+                self._register_failure()
+                return False
+            ok = await self._verify_stored(stored, passcode)
+            if ok:
+                self._unlocked = True
+                self._notify_unlock()
+                return True
+            return False
 
     def _clear_throttle(self) -> None:
         self._verify_failures = 0
@@ -121,27 +150,31 @@ class SecurityService:
         self._verify_locked_until = time.monotonic() + backoff
 
     async def disable_passcode(self, current: str) -> None:
-        async with self._db.session() as session:
-            repo = SettingRepo(session)
-            stored = await repo.get(KEY_PASSCODE)
+        async with self._lock:
+            async with self._db.session() as session:
+                stored = await SettingRepo(session).get(KEY_PASSCODE)
             if not stored:
                 self._passcode_set = False
                 return
-            if not _verify(stored, current):
+            if not await self._verify_stored(stored, current):
                 raise PermissionError("Current passcode is incorrect")
-            await repo.delete(KEY_PASSCODE)
-        self._passcode_set = False
-        self._unlocked = True
+            async with self._db.session() as session:
+                await SettingRepo(session).delete(KEY_PASSCODE)
+            self._passcode_set = False
+            self._unlocked = True
+            self._clear_throttle()
+            self._notify_unlock()
 
     async def reset(self) -> None:
         """Clear the passcode and auto-lock entirely (used on logout)."""
-        async with self._db.session() as session:
-            repo = SettingRepo(session)
-            await repo.delete(KEY_PASSCODE)
-            await repo.delete(KEY_LOCK_TIMEOUT)
-        self._passcode_set = False
-        self._unlocked = True
-        self._clear_throttle()
+        async with self._lock:
+            async with self._db.session() as session:
+                repo = SettingRepo(session)
+                await repo.delete(KEY_PASSCODE)
+                await repo.delete(KEY_LOCK_TIMEOUT)
+            self._passcode_set = False
+            self._unlocked = True
+            self._clear_throttle()
 
     async def set_lock_timeout(self, minutes: int) -> SecurityStatus:
         if minutes < 0 or minutes > MAX_LOCK_TIMEOUT_MINUTES:

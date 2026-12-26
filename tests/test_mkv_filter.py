@@ -117,3 +117,81 @@ async def test_mkv_without_attachments_is_preserved() -> None:
     out = await _collect(_make_factory(blob, [0]))
     assert b"tk" in out
     assert b"media" in out
+
+
+@pytest.mark.asyncio
+async def test_zero_leading_byte_and_truncated_vint_passthrough() -> None:
+    from corbula.services.mkv_filter import _Reader
+
+    # MP4 starts with 0x00 0x00 0x00 0x18 — must pass through byte-for-byte.
+    mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x11" * 64
+    assert await _collect(_make_factory(mp4, [0])) == mp4
+
+    # Truncated VINT ID / size at EOF returns (None, b"") and preserves bytes.
+    reader_zero = _Reader(_make_factory(b"\x00\x01", [0]))
+    assert await reader_zero.read_id() == (None, b"")
+    assert await reader_zero.read_size() == (None, b"")
+    await reader_zero.close()
+
+    truncated = b"\x1a\x45"  # 4-byte EBML ID truncated to 2 bytes
+    assert await _collect(_make_factory(truncated, [0])) == truncated
+
+    # Corrupt 0x00 byte inside Segment children falls back to passthrough.
+    corrupt_children = _el(_TRACKS, b"tk") + b"\x00tail-bytes"
+    blob = _el(_EBML, b"\x42\x86\x81\x01") + _el(_SEGMENT, corrupt_children)
+    out = await _collect(_make_factory(blob, [0]))
+    assert b"tk" in out
+    assert b"\x00tail-bytes" in out
+
+
+@pytest.mark.asyncio
+async def test_unknown_and_huge_skip_sizes_fall_back_without_seeking() -> None:
+    # Unknown-size Attachments (0x01ffffffffffffff = 72 PiB if decoded naively)
+    # must never trigger a huge skip/reopen.
+    unknown_vint = b"\x01\xff\xff\xff\xff\xff\xff\xff"
+    bad_children = _el(_TRACKS, b"tk") + _ATTACHMENTS + unknown_vint + b"rest-payload"
+    blob = _el(_EBML, b"\x42\x86\x81\x01") + _el(_SEGMENT, bad_children)
+    opens: list[int] = []
+
+    def make_chunks(offset: int = 0) -> AsyncGenerator[bytes, None]:
+        opens.append(offset)
+
+        async def _gen() -> AsyncGenerator[bytes, None]:
+            yield blob[offset:]
+
+        return _gen()
+
+    out = await _collect(make_chunks)
+    assert opens == [0]
+    assert b"rest-payload" in out
+
+    # Oversize (> _MAX_SKIP_BYTES) Attachments also falls back without seeking.
+    huge_vint = _vint(10 * 1024**3)
+    huge_children = _el(_TRACKS, b"tk") + _ATTACHMENTS + huge_vint + b"after-huge"
+    blob2 = _el(_EBML, b"\x42\x86\x81\x01") + _el(_SEGMENT, huge_children)
+    opens.clear()
+
+    def make_chunks2(offset: int = 0) -> AsyncGenerator[bytes, None]:
+        opens.append(offset)
+
+        async def _gen() -> AsyncGenerator[bytes, None]:
+            yield blob2[offset:]
+
+        return _gen()
+
+    out2 = await _collect(make_chunks2)
+    assert opens == [0]
+    assert b"after-huge" in out2
+
+
+@pytest.mark.asyncio
+async def test_seek_to_inside_cluster_header_preserves_cluster_header() -> None:
+    children = _el(_TRACKS, b"tk") + _el(_CLUSTER, b"cluster-payload")
+    blob = _el(_EBML, b"\x42\x86\x81\x01") + _el(_SEGMENT, children)
+    cluster_start = blob.index(_CLUSTER)
+    # seek_to lands inside the 12-byte Cluster ID + size header (cluster_start < seek_to <= pos).
+    out = bytearray()
+    async for chunk in filter_mkv(_make_factory(blob, [0]), seek_to=cluster_start + 2):
+        out += chunk
+    assert _CLUSTER in out
+    assert b"cluster-payload" in out

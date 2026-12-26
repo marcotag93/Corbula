@@ -6,7 +6,6 @@ import pytest
 
 from corbula.db.repositories import (
     FolderItemRepo,
-    PinnedOverrideRepo,
     SettingRepo,
     VirtualFolderRepo,
 )
@@ -55,17 +54,6 @@ async def test_folder_item_unlink_variants(db: Database) -> None:
         assert await items.unlink_by_ref(folder.id, 2, 101) is True
         assert await items.unlink_by_ref(folder.id, 2, 101) is False
         assert len(await items.list_by_folder(folder.id)) == 0
-
-
-async def test_pinned_override_upsert(db: Database) -> None:
-    async with db.session() as session:
-        repo = PinnedOverrideRepo(session)
-        row = await repo.upsert(chat_id=1, message_id=10, hidden=True)
-        assert row.hidden is True
-        row2 = await repo.upsert(chat_id=1, message_id=10, custom_label="Keep")
-        assert row2.id == row.id
-        assert row2.hidden is True
-        assert row2.custom_label == "Keep"
 
 
 async def test_settings_repo(db: Database) -> None:

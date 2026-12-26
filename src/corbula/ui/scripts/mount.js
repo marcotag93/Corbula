@@ -1,14 +1,116 @@
 import { api } from "/scripts/api.js";
-import { $, state, toast } from "/scripts/core.js";
-import { itemsSignature, renderItems } from "/scripts/content.js";
+import { $, state, toast, hasAnySelection } from "/scripts/core.js";
+import {
+  currentRenderSeq, isFolderOpBusy, isSearchView, itemsSignature, missingSignature,
+  refreshSearchIfOpen, renderItems, setFolderMissing,
+} from "/scripts/content.js";
 import { foldersSignature, loadFolders } from "/scripts/sidebar.js";
 import { renderPathbar } from "/scripts/navigation.js";
 import { openModal } from "/scripts/modal.js";
+import { notifyTransferActivity, refreshTransfers } from "/scripts/transfers.js";
 
 /* -------- Mount as drive (WinFsp / FUSE) -------- */
 const AUTO_REFRESH_MS = 3000;
 let autoRefreshPending = false;
 let lastRevision = null;
+let autoMountSession = 0;
+let autoMountAttempted = false;
+let autoMountInFlight = false;
+let autoMountActiveSession = -1;
+let autoMountTail = Promise.resolve();
+
+export function isAutoMountInFlight() {
+  return autoMountInFlight;
+}
+
+export function resetAutoMountSession() {
+  autoMountSession++;
+  autoMountAttempted = false;
+}
+
+export async function loadAutoMount() {
+  try {
+    const res = await api.settings.getAutoMount();
+    state.autoMount = !!res?.enabled;
+  } catch {
+    state.autoMount = false;
+  }
+  return state.autoMount;
+}
+
+export async function maybeAutoMount({ force = false, waitFor = null, reason = "startup" } = {}) {
+  const session = autoMountSession;
+  if (state.locked) return false;
+  if (autoMountInFlight && autoMountActiveSession === session) return false;
+  if (!force && autoMountAttempted) return false;
+  if (!force && !state.autoMount) return false;
+
+  const prevTail = autoMountTail;
+  autoMountInFlight = true;
+  autoMountActiveSession = session;
+  autoMountAttempted = true;
+
+  let releaseTail;
+  const myTail = new Promise((r) => {
+    releaseTail = r;
+  });
+  autoMountTail = myTail;
+
+  try {
+    await prevTail;
+    if (waitFor) {
+      try {
+        await waitFor;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (session !== autoMountSession || state.locked) return false;
+    await initMount();
+    if (session !== autoMountSession || state.locked) return false;
+    if (!state.mount?.available) {
+      if (state.autoMount || force) {
+        const prefix = reason === "remount" ? "Re-mount skipped" : "Auto-mount skipped";
+        toast(`${prefix}: mount driver is not installed`);
+      }
+      return false;
+    }
+    if (state.mount.mounted) return true;
+    const st = await api.mount.mount();
+    if (session !== autoMountSession || state.locked) {
+      if (st?.mounted) {
+        try {
+          const u = await api.mount.unmount();
+          if (session === autoMountSession) state.mount = u;
+        } catch {
+          /* ignore */
+        }
+      }
+      return false;
+    }
+    state.mount = st;
+    await initMount();
+    if (session !== autoMountSession || state.locked) return false;
+    if (st?.mounted) {
+      const prefix = reason === "remount" ? "Drive re-mounted" : "Auto-mounted drive";
+      toast(`${prefix} at ${st.mountpoint}`);
+      return true;
+    }
+    return false;
+  } catch (e) {
+    if (session === autoMountSession && !state.locked) {
+      const prefix = reason === "remount" ? "Re-mount failed" : "Auto-mount failed";
+      toast(`${prefix}: ${e.message}`);
+    }
+    return false;
+  } finally {
+    if (autoMountActiveSession === session) {
+      autoMountInFlight = false;
+      autoMountActiveSession = -1;
+    }
+    releaseTail();
+  }
+}
 
 // Don't yank the UI out from under an open menu/dialog/viewer or an active
 // selection — auto-refresh only runs when the user isn't mid-interaction.
@@ -18,21 +120,44 @@ function uiBusy() {
     !$("#context-menu").hidden ||
     !$("#context-submenu").hidden ||
     !$("#viewer").hidden ||
-    state.selection.size > 0
+    isFolderOpBusy() ||
+    hasAnySelection()
   );
 }
 
 async function refreshViewIfChanged() {
-  if (!state.view || state.view.kind !== "folder") return;
-  let items;
+  if (state.locked || isFolderOpBusy() || !state.view) return;
+  if (isSearchView() || state.view.kind === "smart" || state.view.kind === "tag") {
+    refreshSearchIfOpen();
+    return;
+  }
+  if (state.view.kind !== "folder") return;
+  const seq = currentRenderSeq();
+  const folderId = state.view.id;
+  let listing;
   try {
-    items = (await api.folders.contents(state.view.id)).items;
+    listing = await api.folders.contents(folderId);
   } catch {
     return; // folder may have just been removed; the sidebar sync handles it
   }
-  if (itemsSignature(items) === state.itemsSig) return; // nothing changed: no rebuild
+  if (
+    state.locked ||
+    isFolderOpBusy() ||
+    seq !== currentRenderSeq() ||
+    !state.view ||
+    state.view.kind !== "folder" ||
+    state.view.id !== folderId
+  ) {
+    return;
+  }
+  const items = listing.items || [];
+  const missing = listing.missing || [];
+  if (itemsSignature(items) === state.itemsSig && missingSignature(missing) === state.missingSig) {
+    return; // nothing changed: no rebuild
+  }
   const v = $("#view");
   const top = v.scrollTop;
+  setFolderMissing(missing);
   renderItems(items, "folder");
   v.scrollTop = top; // keep the user's scroll position across the refresh
 }
@@ -51,11 +176,14 @@ async function drainMountNotices() {
 }
 
 async function autoRefresh() {
-  if (autoRefreshPending || !(state.mount && state.mount.mounted)) return;
+  if (autoRefreshPending || state.locked || !(state.mount && state.mount.mounted)) return;
   autoRefreshPending = true;
   try {
     await drainMountNotices(); // surface rejected-copy messages even while busy
-    if (document.hidden || uiBusy()) return;
+    if (!state.locked && !document.hidden) {
+      void refreshTransfers({ silent: true });
+    }
+    if (state.locked || document.hidden || uiBusy()) return;
     // Cheap change-token poll first: skip the full folder/items listing when
     // nothing in the library changed since the last refresh.
     let rev = null;
@@ -64,8 +192,9 @@ async function autoRefresh() {
     } catch {
       /* fall through to a full fetch on a transient revision-poll error */
     }
-    if (rev !== null && rev === lastRevision) return;
+    if (state.locked || (rev !== null && rev === lastRevision)) return;
     const folders = await api.folders.list();
+    if (state.locked) return;
     if (foldersSignature(folders) !== state.foldersSig) {
       await loadFolders(folders);
       renderPathbar();
@@ -135,7 +264,7 @@ export function mountDrive() {
   });
 }
 
-export async function unmountDrive() {
+async function performUnmount() {
   try {
     state.mount = await api.mount.unmount();
     toast("Drive unmounted");
@@ -143,4 +272,46 @@ export async function unmountDrive() {
     toast(`Unmount failed: ${e.message}`);
   }
   await initMount();
+  notifyTransferActivity();
+}
+
+let unmountChecking = false;
+
+export async function unmountDrive() {
+  if (unmountChecking || state.locked) return;
+  unmountChecking = true;
+  let mountUploads = 0;
+  try {
+    const data = await api.transfers.list();
+    mountUploads = Number(data?.mount_uploads_active) || 0;
+  } catch {
+    /* fall through and unmount if transfers endpoint is unreachable */
+  }
+  if (state.locked) {
+    unmountChecking = false;
+    return;
+  }
+  if (mountUploads > 0) {
+    unmountChecking = false;
+    const noun = mountUploads === 1 ? "upload" : "uploads";
+    const verb = mountUploads === 1 ? "is" : "are";
+    const pronoun = mountUploads === 1 ? "it" : "them";
+    openModal({
+      title: "Uploads in progress",
+      description: `${mountUploads} ${noun} from the mounted drive ${verb} still uploading to Telegram. Unmounting now will interrupt ${pronoun}.`,
+      hideInput: true,
+      confirmLabel: "Unmount anyway",
+      destructive: true,
+      onConfirm: async () => {
+        await performUnmount();
+        return true;
+      },
+    });
+    return;
+  }
+  try {
+    await performUnmount();
+  } finally {
+    unmountChecking = false;
+  }
 }

@@ -15,7 +15,6 @@ repos:
     hooks:
       - id: ruff
         args: [--fix]
-      - id: ruff-format
 
   - repo: https://github.com/psf/black
     rev: 24.8.0
@@ -30,6 +29,12 @@ repos:
           - pydantic>=2.8
           - pydantic-settings>=2.5
           - sqlalchemy[asyncio]>=2.0
+          - aiosqlite>=0.20
           - fastapi>=0.115
+          - uvicorn>=0.32
+          - pillow>=10.0
+          - anyio>=4.4
+          - cryptography>=43.0
+          - python-multipart>=0.0.12
         args: [--config-file=pyproject.toml]
         files: ^src/

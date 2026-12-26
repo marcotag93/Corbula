@@ -16,14 +16,14 @@ on:
         type: boolean
         default: true
       build_windows:
-        description: Build Windows EXE
+        description: Build Windows Portable and Setup EXE
         type: boolean
         default: true
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   dmg:
@@ -32,10 +32,10 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
 
       - name: Set up Python 3.11
         run: uv python install 3.11
@@ -45,7 +45,13 @@ jobs:
 
       - name: Read version
         id: version
-        run: echo "version=$(uv run python -c 'from corbula import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+        run: |
+          VERSION="$(uv run python -c 'from corbula import __version__; print(__version__)')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match corbula.__version__ (${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Generate icon
         run: uv run python .github/packaging/make_icons.py icns
@@ -53,25 +59,36 @@ jobs:
       - name: Build with PyInstaller
         run: uv run pyinstaller --noconfirm .github/packaging/corbula.spec
 
+      - name: Self-check bundled app
+        run: dist/Corbula.app/Contents/MacOS/corbula --self-check
+
       - name: Create dmg
         run: |
-          hdiutil create -volname Corbula -srcfolder dist/Corbula.app -ov -format UDZO \
+          rm -rf dist/dmg-stage
+          mkdir -p dist/dmg-stage
+          cp -R dist/Corbula.app dist/dmg-stage/Corbula.app
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create -volname Corbula -srcfolder dist/dmg-stage -ov -format UDZO \
             "dist/Corbula-${{ steps.version.outputs.version }}-macos-arm64.dmg"
 
       - name: Smoke check
-        run: test -s "dist/Corbula-${{ steps.version.outputs.version }}-macos-arm64.dmg"
+        run: |
+          DMG="dist/Corbula-${{ steps.version.outputs.version }}-macos-arm64.dmg"
+          test -s "$DMG"
+          MNT="$(mktemp -d /tmp/corbula-dmg-check-XXXXXX)"
+          cleanup() {
+            hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || hdiutil detach "$MNT" -force -quiet >/dev/null 2>&1 || true
+            rmdir "$MNT" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          test -d "$MNT/Corbula.app/Contents/MacOS"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: corbula-macos-dmg-arm64
           path: dist/Corbula-*.dmg
           if-no-files-found: error
-
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/Corbula-*.dmg
 
   linux:
     if: github.event_name == 'push' || inputs.build_appimage || inputs.build_deb
@@ -83,7 +100,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system packages (PyGObject build deps + GStreamer)
         run: |
@@ -95,7 +112,7 @@ jobs:
             gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
 
       - name: Set up Python 3.11
         run: uv python install 3.11
@@ -105,10 +122,22 @@ jobs:
 
       - name: Read version
         id: version
-        run: echo "version=$(uv run python -c 'from corbula import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+        run: |
+          VERSION="$(uv run python -c 'from corbula import __version__; print(__version__)')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match corbula.__version__ (${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate icon
+        run: uv run python .github/packaging/make_icons.py png
 
       - name: Build with PyInstaller
         run: uv run pyinstaller --noconfirm .github/packaging/corbula.spec
+
+      - name: Self-check bundled app
+        run: dist/corbula/corbula --self-check
 
       - name: Build AppImage
         if: github.event_name == 'push' || inputs.build_appimage
@@ -117,10 +146,11 @@ jobs:
           mkdir -p AppDir/usr/bin
           cp -r dist/corbula/. AppDir/usr/bin/
           cp .github/packaging/linux/corbula.desktop AppDir/
-          cp src/corbula/ui/corbula-mark-teal.png AppDir/corbula.png
+          cp .github/packaging/corbula.png AppDir/corbula.png
           ln -s usr/bin/corbula AppDir/AppRun
           curl -fsSL -o appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           ./appimagetool --appimage-extract-and-run AppDir \
             "dist/Corbula-${VERSION}-x86_64.AppImage"
@@ -139,7 +169,7 @@ jobs:
           cp -r dist/corbula/. "$PKG/opt/corbula/"
           ln -s /opt/corbula/corbula "$PKG/usr/bin/corbula"
           cp .github/packaging/linux/corbula.desktop "$PKG/usr/share/applications/"
-          cp src/corbula/ui/corbula-mark-teal.png \
+          cp .github/packaging/corbula.png \
             "$PKG/usr/share/icons/hicolor/512x512/apps/corbula.png"
           cat > "$PKG/DEBIAN/control" <<EOF
           Package: corbula
@@ -147,8 +177,8 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= 2.39), libgtk-3-0t64 | libgtk-3-0, gir1.2-gtk-3.0, libwebkit2gtk-4.1-0, gir1.2-webkit2-4.1, libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1, libgirepository-1.0-1, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav
-          Recommends: libfuse2, gnome-keyring, libcanberra-gtk3-module
+          Depends: libc6 (>= 2.39), libgtk-3-0t64 | libgtk-3-0, gir1.2-gtk-3.0, libwebkit2gtk-4.1-0, gir1.2-webkit2-4.1, libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1, libgirepository-1.0-1, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gl
+          Recommends: libfuse2t64 | libfuse2, gnome-keyring, libcanberra-gtk3-module
           Maintainer: Marco Tagliaferri <marco.tagliaferri93@gmail.com>
           Description: Browse your Telegram channels as a desktop file manager
            Local single-user desktop app. Read-only on Telegram; virtual
@@ -161,7 +191,7 @@ jobs:
         if: github.event_name == 'push' || inputs.build_deb
         run: dpkg-deb --info "dist/Corbula_${{ steps.version.outputs.version }}_amd64.deb"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: corbula-linux-appimage-deb
           path: |
@@ -169,23 +199,15 @@ jobs:
             dist/Corbula_*.deb
           if-no-files-found: error
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/Corbula-*.AppImage
-            dist/Corbula_*.deb
-
   exe:
     if: github.event_name == 'push' || inputs.build_windows
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
 
       - name: Set up Python 3.11
         run: uv python install 3.11
@@ -196,30 +218,110 @@ jobs:
       - name: Read version
         id: version
         shell: bash
-        run: echo "version=$(uv run python -c 'from corbula import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+        run: |
+          VERSION="$(uv run python -c 'from corbula import __version__; print(__version__)')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" != "v${VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match corbula.__version__ (${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Generate icon
         run: uv run python .github/packaging/make_icons.py ico
 
-      - name: Build with PyInstaller
-        run: uv run pyinstaller --noconfirm .github/packaging/corbula.spec
-
-      - name: Name artifact
+      - name: Build Portable with PyInstaller (onefile)
         shell: bash
-        run: mv dist/Corbula.exe "dist/Corbula-${{ steps.version.outputs.version }}-windows-x64.exe"
+        run: |
+          CORBULA_WIN_BUNDLE=onefile uv run pyinstaller --noconfirm .github/packaging/corbula.spec
+          mv dist/Corbula.exe "dist/Corbula-${{ steps.version.outputs.version }}-windows-x64-portable.exe"
 
-      - name: Smoke check
+      - name: Smoke check Portable
         shell: bash
-        run: test -s "dist/Corbula-${{ steps.version.outputs.version }}-windows-x64.exe"
+        run: |
+          PORTABLE="dist/Corbula-${{ steps.version.outputs.version }}-windows-x64-portable.exe"
+          test -s "$PORTABLE"
+          "$PORTABLE" --self-check
 
-      - uses: actions/upload-artifact@v4
+      - name: Build Setup payload with PyInstaller (onedir)
+        shell: bash
+        run: CORBULA_WIN_BUNDLE=onedir uv run pyinstaller --clean --noconfirm .github/packaging/corbula.spec
+
+      - name: Self-check Setup payload
+        shell: bash
+        run: ./dist/Corbula/Corbula.exe --self-check
+
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" ".github\packaging\windows\corbula.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke check Windows Setup Installer
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist\Corbula-${{ steps.version.outputs.version }}-windows-x64-setup.exe").Path
+          $installDir = Join-Path $env:RUNNER_TEMP "corbula-setup-smoke"
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$installDir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+          $exe = Join-Path $installDir "Corbula.exe"
+          if (-not (Test-Path $exe)) { throw "Installed Corbula.exe missing at $exe" }
+          $sc = Start-Process -FilePath $exe -ArgumentList "--self-check" -Wait -PassThru
+          if ($sc.ExitCode -ne 0) { throw "Installed --self-check failed with exit code $($sc.ExitCode)" }
+          $unins = Join-Path $installDir "unins000.exe"
+          $u = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($u.ExitCode)" }
+          $deadline = (Get-Date).AddSeconds(15)
+          while ((Test-Path $exe) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path $exe) { throw "Corbula.exe still present after uninstall" }
+
+      - name: Upload Windows Portable artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: corbula-windows-exe
-          path: dist/Corbula-*.exe
+          name: corbula-windows-x64-portable
+          path: dist/Corbula-*-windows-x64-portable.exe
           if-no-files-found: error
 
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows Setup artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: dist/Corbula-*.exe
+          name: corbula-windows-x64-setup
+          path: dist/Corbula-*-windows-x64-setup.exe
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [dmg, linux, exe]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          shopt -s nullglob
+          cd dist
+          files=(Corbula-* Corbula_*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No release artifacts found to hash" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*

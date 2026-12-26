@@ -41,7 +41,7 @@ def upgrade() -> None:
         sa.Column("hlc", sa.String(length=40), nullable=False),
         sa.Column("op_type", sa.String(length=32), nullable=False),
         sa.Column("payload", sa.String(length=4096), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index("ix_sync_ops_op_id", "sync_ops", ["op_id"], unique=True)
     op.create_index("ix_sync_ops_hlc", "sync_ops", ["hlc"])

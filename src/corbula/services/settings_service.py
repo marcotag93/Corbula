@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 from ..config import Settings, get_settings
 from ..db.repositories import SettingRepo
 from ..db.session import Database, get_database
+from . import sync_log
 
 KEY_DOWNLOADS_DIR = "downloads_dir"
 KEY_AUTH_PERSIST_DAYS = "auth_persist_days"
@@ -19,20 +21,22 @@ KEY_AUTH_LAST_LOGIN = "auth_last_login"
 KEY_HIDDEN_CHANNELS = "hidden_channels"
 KEY_CHANNEL_ORDER = "channel_order"
 KEY_CHANNEL_COLORS = "channel_colors"
-KEY_THEME = "theme"
 KEY_MOUNT_DRIVE = "mount_drive"
+KEY_AUTO_MOUNT = "auto_mount"
 KEY_STORAGE_LIMIT_BYTES = "storage_limit_bytes"
+KEY_PREFERRED_PLAYER = "preferred_player"
 
 DEFAULT_AUTH_PERSIST_DAYS = 30
 MAX_AUTH_PERSIST_DAYS = 365
-THEMES = ("light", "dark")
-DEFAULT_THEME = "light"
 _IS_WINDOWS = sys.platform == "win32"
 # Drive letter on Windows; mount directory on POSIX (created at mount time).
 DEFAULT_MOUNT_DRIVE = "T:" if _IS_WINDOWS else str(Path.home() / "CorbulaDrive")
+DEFAULT_AUTO_MOUNT = False
 DEFAULT_STORAGE_LIMIT_BYTES = 50 * 1024**3  # 50 GiB; 0 = unlimited
 MAX_STORAGE_LIMIT_BYTES = 1 << 50  # 1 PiB
 STORAGE_LOW_BYTES = 10 * 1024**3  # warn when free drops below ~10 GiB
+DEFAULT_PREFERRED_PLAYER = "builtin"
+PREFERRED_PLAYERS = frozenset({"builtin", "vlc", "frame", "mpv", "iina"})
 _DRIVE_RE = re.compile(r"[A-Za-z]:")
 _COLOR_RE = re.compile(r"#[0-9a-fA-F]{6}")
 
@@ -62,9 +66,15 @@ class SettingsService:
         self,
         db: Database | None = None,
         settings: Settings | None = None,
+        on_sync_op: Callable[[], None] | None = None,
     ) -> None:
         self._db = db or get_database()
         self._settings = settings or get_settings()
+        self._on_sync_op = on_sync_op
+
+    def _notify_sync_op(self) -> None:
+        if self._on_sync_op is not None:
+            self._on_sync_op()
 
     async def get_downloads_path(self) -> DownloadsPathView:
         default_path = str(self._settings.downloads_dir)
@@ -82,10 +92,21 @@ class SettingsService:
             repo = SettingRepo(session)
             if path is None or path.strip() == "":
                 await repo.delete(KEY_DOWNLOADS_DIR)
-                return await self.get_downloads_path()
-            resolved = Path(path).expanduser()
-            resolved.mkdir(parents=True, exist_ok=True)
-            await repo.set(KEY_DOWNLOADS_DIR, str(resolved))
+            else:
+                if "\x00" in path:
+                    raise ValueError("Downloads path contains invalid characters")
+                raw_path = Path(path.strip()).expanduser()
+                if not raw_path.is_absolute():
+                    raise ValueError("Downloads path must be an absolute path")
+                resolved = raw_path.resolve(strict=False)
+                if resolved == Path(resolved.anchor):
+                    raise ValueError("Downloads path must not be the filesystem root")
+                if resolved == self._settings.data_dir:
+                    raise ValueError("Downloads path must not be the application data directory")
+                if resolved.exists() and not resolved.is_dir():
+                    raise ValueError("Downloads path must be a directory")
+                resolved.mkdir(parents=True, exist_ok=True)
+                await repo.set(KEY_DOWNLOADS_DIR, str(resolved))
         return await self.get_downloads_path()
 
     async def resolve_downloads_dir(self) -> Path:
@@ -123,19 +144,33 @@ class SettingsService:
         return _coerce_id_list(raw)
 
     async def set_channel_hidden(self, chat_id: int, hidden: bool) -> list[int]:
-        async with self._db.session() as session:
+        recorded = False
+        async with self._db.write_session() as session:
             repo = SettingRepo(session)
             current = set(_coerce_id_list(await repo.get(KEY_HIDDEN_CHANNELS)))
             if hidden:
                 current.add(chat_id)
             else:
                 current.discard(chat_id)
-            await repo.set(KEY_HIDDEN_CHANNELS, json.dumps(sorted(current)))
-        return await self.get_hidden_channels()
+            ordered = sorted(current)
+            await repo.set(KEY_HIDDEN_CHANNELS, json.dumps(ordered))
+            if (await repo.get(sync_log.ENABLED_KEY)) == "1":
+                await sync_log.record_setting_upsert(session, KEY_HIDDEN_CHANNELS, ordered)
+                recorded = True
+        if recorded:
+            self._notify_sync_op()
+        return ordered
 
     async def show_all_channels(self) -> list[int]:
-        async with self._db.session() as session:
-            await SettingRepo(session).delete(KEY_HIDDEN_CHANNELS)
+        recorded = False
+        async with self._db.write_session() as session:
+            repo = SettingRepo(session)
+            await repo.delete(KEY_HIDDEN_CHANNELS)
+            if (await repo.get(sync_log.ENABLED_KEY)) == "1":
+                await sync_log.record_setting_upsert(session, KEY_HIDDEN_CHANNELS, [])
+                recorded = True
+        if recorded:
+            self._notify_sync_op()
         return []
 
     async def get_channel_order(self) -> list[int]:
@@ -144,9 +179,17 @@ class SettingsService:
         return _coerce_id_list(raw)
 
     async def set_channel_order(self, chat_ids: list[int]) -> list[int]:
-        async with self._db.session() as session:
-            await SettingRepo(session).set(KEY_CHANNEL_ORDER, json.dumps(chat_ids))
-        return chat_ids
+        ordered = list(dict.fromkeys(chat_ids))
+        recorded = False
+        async with self._db.write_session() as session:
+            repo = SettingRepo(session)
+            await repo.set(KEY_CHANNEL_ORDER, json.dumps(ordered))
+            if (await repo.get(sync_log.ENABLED_KEY)) == "1":
+                await sync_log.record_setting_upsert(session, KEY_CHANNEL_ORDER, ordered)
+                recorded = True
+        if recorded:
+            self._notify_sync_op()
+        return ordered
 
     async def get_channel_colors(self) -> dict[str, str]:
         async with self._db.session() as session:
@@ -154,16 +197,22 @@ class SettingsService:
         return _coerce_color_map(raw)
 
     async def set_channel_color(self, chat_id: int, color: str | None) -> dict[str, str]:
-        async with self._db.session() as session:
+        if color is not None and not _COLOR_RE.fullmatch(color):
+            raise ValueError("color must be a #RRGGBB hex value")
+        recorded = False
+        async with self._db.write_session() as session:
             repo = SettingRepo(session)
             current = _coerce_color_map(await repo.get(KEY_CHANNEL_COLORS))
             if color is None:
                 current.pop(str(chat_id), None)
             else:
-                if not _COLOR_RE.fullmatch(color):
-                    raise ValueError("color must be a #RRGGBB hex value")
                 current[str(chat_id)] = color.lower()
             await repo.set(KEY_CHANNEL_COLORS, json.dumps(current))
+            if (await repo.get(sync_log.ENABLED_KEY)) == "1":
+                await sync_log.record_setting_upsert(session, KEY_CHANNEL_COLORS, current)
+                recorded = True
+        if recorded:
+            self._notify_sync_op()
         return current
 
     async def get_mount_drive(self) -> str:
@@ -177,6 +226,18 @@ class SettingsService:
             await SettingRepo(session).set(KEY_MOUNT_DRIVE, normalised)
         return normalised
 
+    async def get_auto_mount(self) -> bool:
+        async with self._db.session() as session:
+            raw = await SettingRepo(session).get(KEY_AUTO_MOUNT)
+        if raw is None:
+            return DEFAULT_AUTO_MOUNT
+        return raw == "1"
+
+    async def set_auto_mount(self, enabled: bool) -> bool:
+        async with self._db.session() as session:
+            await SettingRepo(session).set(KEY_AUTO_MOUNT, "1" if enabled else "0")
+        return bool(enabled)
+
     async def get_storage_limit(self) -> int:
         async with self._db.session() as session:
             raw = await SettingRepo(session).get(KEY_STORAGE_LIMIT_BYTES)
@@ -189,17 +250,17 @@ class SettingsService:
             await SettingRepo(session).set(KEY_STORAGE_LIMIT_BYTES, str(limit_bytes))
         return limit_bytes
 
-    async def get_theme(self) -> str:
+    async def get_preferred_player(self) -> str:
         async with self._db.session() as session:
-            stored = await SettingRepo(session).get(KEY_THEME)
-        return stored if stored in THEMES else DEFAULT_THEME
+            raw = await SettingRepo(session).get(KEY_PREFERRED_PLAYER)
+        return _coerce_preferred_player(raw)
 
-    async def set_theme(self, theme: str) -> str:
-        if theme not in THEMES:
-            raise ValueError("theme must be 'light' or 'dark'")
+    async def set_preferred_player(self, player: str) -> str:
+        if player not in PREFERRED_PLAYERS:
+            raise ValueError(f"Unsupported video player: {player!r}")
         async with self._db.session() as session:
-            await SettingRepo(session).set(KEY_THEME, theme)
-        return theme
+            await SettingRepo(session).set(KEY_PREFERRED_PLAYER, player)
+        return player
 
 
 def normalize_mountpoint(raw: str, *, windows: bool = _IS_WINDOWS) -> str:
@@ -211,9 +272,12 @@ def normalize_mountpoint(raw: str, *, windows: bool = _IS_WINDOWS) -> str:
         if not _DRIVE_RE.fullmatch(cleaned):
             raise ValueError("drive must be a letter followed by ':' (e.g. 'T:')")
         return cleaned.upper()
-    path = Path(cleaned).expanduser()
-    if not cleaned or not path.is_absolute():
+    if not cleaned:
         raise ValueError("mount folder must be an absolute path")
+    path = Path(cleaned).expanduser()
+    if not path.is_absolute():
+        raise ValueError("mount folder must be an absolute path")
+    path = path.resolve(strict=False)
     if path == Path(path.anchor):
         raise ValueError("mount folder must not be the filesystem root")
     return str(path)
@@ -271,3 +335,9 @@ def _coerce_limit(raw: str | None, default: int) -> int:
     except ValueError:
         return default
     return max(0, min(MAX_STORAGE_LIMIT_BYTES, value))
+
+
+def _coerce_preferred_player(raw: str | None) -> str:
+    if raw in PREFERRED_PLAYERS:
+        return raw
+    return DEFAULT_PREFERRED_PLAYER

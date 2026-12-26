@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "corbula"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Local desktop file browser for a single Telegram account, read-only."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,7 +31,6 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "sqlalchemy[asyncio]>=2.0",
     "aiosqlite>=0.20",
-    "alembic>=1.13",
     "pywebview>=5.3",
     "pystray>=0.19",
     "pillow>=10.0",
@@ -41,6 +40,7 @@ dependencies = [
     "python-multipart>=0.0.12",
     "anyio>=4.4",
     "cryptg>=0.6.0",
+    "cryptography>=43.0",
     # Linux GUI runtime: pywebview's GTK/WebKit2GTK backend + pystray's X11
     # fallback. Built from source — needs libgirepository1.0-dev, libcairo2-dev
     # and pkg-config (see README "Linux webview").
@@ -54,6 +54,7 @@ mount = [
     "fusepy>=3.0.1; platform_system != 'Windows'",
 ]
 dev = [
+    "alembic>=1.13",
     "ruff>=0.6",
     "black>=24.8,<25",
     "mypy>=1.11",
@@ -73,6 +74,9 @@ corbula = "corbula.__main__:main"
 [project.urls]
 Homepage = "https://github.com/marcotag93/Corbula"
 Issues = "https://github.com/marcotag93/Corbula/issues"
+
+[tool.hatch.version]
+path = "src/corbula/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/corbula"]
@@ -142,7 +146,6 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 filterwarnings = [
     "error",
-    "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
 
 [tool.coverage.run]
@@ -150,24 +153,11 @@ branch = true
 source = ["corbula"]
 omit = [
     "src/corbula/__main__.py",
-    "src/corbula/app.py",
     "src/corbula/logging_setup.py",
     "src/corbula/db/migrations/*",
-    "src/corbula/telegram/*",
+    "src/corbula/telegram/client.py",
     "src/corbula/mount/operations.py",
     "src/corbula/mount/manager.py",
-    "src/corbula/mount/service.py",
-    "src/corbula/api/v1/mount.py",
-    "src/corbula/services/browse_service.py",
-    "src/corbula/services/download_service.py",
-    "src/corbula/services/transcode_service.py",
-    "src/corbula/api/v1/auth.py",
-    "src/corbula/api/v1/chats.py",
-    "src/corbula/api/v1/thumbs.py",
-    "src/corbula/api/v1/media.py",
-    "src/corbula/api/v1/downloads.py",
-    "src/corbula/api/v1/security.py",
-    "src/corbula/api/dependencies.py",
 ]
 
 [tool.coverage.report]
