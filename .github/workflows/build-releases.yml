@@ -191,12 +191,20 @@ jobs:
         if: github.event_name == 'push' || inputs.build_deb
         run: dpkg-deb --info "dist/Corbula_${{ steps.version.outputs.version }}_amd64.deb"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Upload Linux AppImage artifact
+        if: github.event_name == 'push' || inputs.build_appimage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: corbula-linux-appimage-deb
-          path: |
-            dist/Corbula-*.AppImage
-            dist/Corbula_*.deb
+          name: corbula-linux-x86_64-appimage
+          path: dist/Corbula-*.AppImage
+          if-no-files-found: error
+
+      - name: Upload Linux DEB artifact
+        if: github.event_name == 'push' || inputs.build_deb
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: corbula-linux-amd64-deb
+          path: dist/Corbula_*.deb
           if-no-files-found: error
 
   exe:
@@ -294,12 +302,14 @@ jobs:
           path: dist/Corbula-*-windows-x64-setup.exe
           if-no-files-found: error
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/')
+  checksums:
     needs: [dmg, linux, exe]
+    if: >-
+      always() &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      contains(needs.*.result, 'success')
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Download release artifacts
@@ -312,6 +322,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
+          export LC_ALL=C
           cd dist
           files=(Corbula-* Corbula_*)
           if (( ${#files[@]} == 0 )); then
@@ -320,6 +331,34 @@ jobs:
           fi
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: corbula-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [dmg, linux, exe, checksums]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify SHA-256 checksums
+        shell: bash
+        run: |
+          cd dist
+          test -s SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
 
       - name: Attach to release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
